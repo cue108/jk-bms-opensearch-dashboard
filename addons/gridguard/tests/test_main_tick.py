@@ -1534,6 +1534,28 @@ def test_realdeps_forecast_refresh_throttles_and_ships_revisions(make_deps, monk
     assert len(outlook) == 2
 
 
+def test_realdeps_reach_sample_refresh_writes_a_throttled_heartbeat(make_deps,
+                                                                    monkeypatch):
+    """The cluster heartbeat: one reach_sample event ({reachable}) every
+    REACH_SAMPLE_MIN so every consumer reads the link state with its timestamp
+    from the cluster. Immediate at start, throttled in between, best-effort."""
+    import gridguard.main as main_mod
+    deps = make_deps(**SUN_ENV)
+    ticks = {"t": 7000.0}
+    monkeypatch.setattr(main_mod._time, "monotonic", lambda: ticks["t"])
+    samples: list = []
+    deps.audit = lambda ev, inputs=None, **kw: samples.append((ev, inputs))
+    deps.reachable = lambda: True
+    deps.reach_sample_refresh()
+    deps.reach_sample_refresh()               # inside the window: no second entry
+    assert samples == [("reach_sample", {"reachable": True})]
+    ticks["t"] += 10 * 60.0 + 1               # the cadence passed
+    deps.reachable = lambda: False            # the link dropped between samples
+    deps.reach_sample_refresh()
+    assert samples == [("reach_sample", {"reachable": True}),
+                       ("reach_sample", {"reachable": False})]
+
+
 def test_realdeps_forecast_refresh_never_raises(make_deps, monkeypatch):
     import gridguard.main as main_mod
     deps = make_deps(**SUN_ENV)

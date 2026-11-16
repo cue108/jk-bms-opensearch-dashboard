@@ -1282,6 +1282,8 @@ def _tier_release_ok(cfg: Config, st: AppState, deps, reading, tier: int) -> boo
     return False
 
 
+REACH_SAMPLE_MIN = 10.0   # the reach heartbeat cadence in the cluster
+
 class RealDeps:
     """Production wiring. DRY_RUN=True: every act() journals+pushes, zero writes."""
 
@@ -1312,6 +1314,7 @@ class RealDeps:
         self._solar_cache: tuple[date, dict, dict] | None = None   # day_bounds + night spans, once/day
         self._yield_cache: tuple[date, dict | None] | None = None  # learn once/day (also caches honest None)
         self._weather_refresh_t: float | None = None  # forecast revision throttle
+        self._reach_sample_t: float | None = None  # reach heartbeat throttle
         self._last_ok_act: tuple | None = None  # identical ok-confirmation only once
         # one "within deadband" audit per (kind, armed signature) — the trail
         # notes the skip once, never per tick
@@ -1493,6 +1496,22 @@ class RealDeps:
         """Restart seed: the newest reach transition from the cluster (same
         home as latest_reserve_tier); honest None on any failure."""
         return self.bms.latest_reach_event()
+
+    def reach_sample_refresh(self) -> None:
+        """Cluster heartbeat: every REACH_SAMPLE_MIN one reach_sample event
+        ({reachable}) so every consumer reads the actor's link state — with
+        its sample timestamp — straight from the cluster. Runs in every phase
+        (the outage window itself gets sampled too), self-throttled as write
+        dedup; best-effort: never raises, never blocks, no gate touched."""
+        now_t = _time.monotonic()
+        if (self._reach_sample_t is not None
+                and now_t - self._reach_sample_t < REACH_SAMPLE_MIN * 60.0):
+            return
+        self._reach_sample_t = now_t        # a failed write consumes the slot
+        try:
+            self.audit("reach_sample", inputs={"reachable": self.reachable()})
+        except Exception:                    # noqa: BLE001 — heartbeat never disturbs
+            pass
 
     def pack_v_avg(self) -> float | None:
         """The eve's Wh-conversion voltage is a cheap AVERAGE over the recent
@@ -2018,6 +2037,7 @@ def run(cfg: Config) -> None:
         deps.forecast_refresh(st)   # forecast revision path (self-throttled)
         # + re-evaluates the reserve tier from the fresh outlook (midday
         # revision overwrites the latch, audits reserve_tier)
+        deps.reach_sample_refresh()  # the reach heartbeat (self-throttled)
         sleep_s = {Phase.NIGHT: cfg.probe_night_s, Phase.MORNING: cfg.poll_morning_s,
                    Phase.DAY_HOLD: cfg.poll_fast_s, Phase.EVE_PLAN: cfg.poll_fast_s,
                    Phase.FINAL: min(60, cfg.poll_fast_s)}[phase]

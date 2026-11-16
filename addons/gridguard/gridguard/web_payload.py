@@ -916,6 +916,7 @@ def fetch_gridguard() -> dict:
         # no transition in the journal = the page renders NOTHING (never
         # inferred in either direction).
         "actor_reachable": None,
+        "actor_reachable_ts": None,
         # battery-capacity formula, LIVE from the newest BMS sample
         "battery_live": {"kwh": round(last_rem * last_pv / 1000.0, 3)
                          if last_rem is not None and last_pv is not None else None,
@@ -973,21 +974,26 @@ def fetch_gridguard() -> dict:
     decision["keep_grid_n"] = sum(
         1 for e in events if e.get("event") == "act"
         and (e.get("action") or {}).get("type") == "keep_grid")
-    # ACTOR REACHABILITY — a DEDICATED newest-first
-    # query (the recent buffer ages out; every reach transition is announced
-    # once)
-    # so the latch state NEVER goes stale-silent on the page. reach_restored
-    # → True, reach_blocked → False, absence → None (honest nothing).
+    # ACTOR REACHABILITY — the newest reach_sample heartbeat (one entry every
+    # REACH_SAMPLE_MIN, written by the daemon cycle) via a dedicated
+    # newest-first query: the link state WITH its sample timestamp straight
+    # from the cluster; absence → None (honest nothing, the page renders
+    # empty).
     try:
         r_hits = _gg_search(GG_EVENTS, {
             "size": 1, "sort": [{"ts": "desc"}],
-            "query": {"terms": {"event": ["reach_blocked", "reach_restored"]}},
-            "_source": ["ts", "event"]}).get("hits", {}).get("hits", [])
+            "query": {"term": {"event": "reach_sample"}},
+            "_source": ["ts", "inputs"]}).get("hits", {}).get("hits", [])
         r_ev = (r_hits[0].get("_source") or {}) if r_hits else {}
-        decision["actor_reachable"] = (None if r_ev.get("event") is None
-                                       else r_ev["event"] == "reach_restored")
+        r_in = r_ev.get("inputs") if isinstance(r_ev.get("inputs"), dict) else {}
+        r_ok = r_in.get("reachable")
+        decision["actor_reachable"] = r_ok if isinstance(r_ok, bool) else None
+        decision["actor_reachable_ts"] = (r_ev.get("ts")
+                                          if decision["actor_reachable"] is not None
+                                          else None)
     except Exception:
         decision["actor_reachable"] = None
+        decision["actor_reachable_ts"] = None
     # ANNOUNCED: the write-confirmed program —
     # a DEDICATED newest-first cluster query (the recent buffer ages out
     # within hours): act / failsafe_timer /

@@ -666,6 +666,31 @@ class BmsSource:
         event = doc.get("event")
         return {"ts": doc.get("ts"), "event": event} if event else None
 
+    def latest_reach_sample(self) -> dict | None:
+        """The NEWEST reach heartbeat (event reach_sample) from the addon's
+        OWN events index — ONE bounded query (size 1, sort ts desc, no scan),
+        same home as latest_reserve_tier. Consumers read the actor's link
+        state WITH the sample timestamp from here. Return = {"ts",
+        "reachable"}; honest None on query error, no docs or a malformed
+        sample — never a fabricated state."""
+        body = {"size": 1, "sort": [{"ts": "desc"}],
+                "query": {"bool": {"filter": [
+                    {"term": {"event": "reach_sample"}}]}},
+                "_source": ["ts", "inputs"]}
+        try:
+            hits = self._search(body, self.os_url, self.events_index,
+                                self.timeout).get("hits", {}).get("hits", [])
+        except Exception:
+            return None
+        if not hits:
+            return None
+        doc = hits[0].get("_source") or {}
+        inputs = doc.get("inputs")
+        reachable = inputs.get("reachable") if isinstance(inputs, dict) else None
+        if not isinstance(reachable, bool):
+            return None
+        return {"ts": doc.get("ts"), "reachable": reachable}
+
     def phase_evidence(self, since_iso: str) -> list[dict]:
         """Durable evidence for the day-scoped phase flags (restart seed).
         Events: grid_off (morning/eve OFF writes morning_done), night_over."""

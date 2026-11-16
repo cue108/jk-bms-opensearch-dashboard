@@ -60,8 +60,8 @@ def _router(req, timeout=None):
         _STUB["cancel_query"] = data.decode()
         c = _STUB.get("cancel")
         return _Resp({"hits": {"hits": [c] if c else []}})
-    if b"reach_blocked" in data and b"reach_restored" in data:
-        # actor reachability (dedicated size-1 query)
+    if b"reach_sample" in data:
+        # actor reachability (the 10-min heartbeat, dedicated size-1 query)
         _STUB["reach_query"] = data.decode()
         r = _STUB.get("reach")
         return _Resp({"hits": {"hits": [r] if r else []}})
@@ -262,28 +262,31 @@ def test_a_failed_disarm_is_not_a_cancel(payload_env):
 # --- actor reachability on the FIRST card --------------------------------------
 def test_actor_reachable_rides_the_newest_reach_transition(payload_env):
     """The Grid state card shows the actor reachability (True green / False
-    amber) — sourced from the NEWEST reach transition via a dedicated
-    newest-first query: a latch state must never age out of any buffer (the
-    announced lesson), and F5 now announces every transition exactly once."""
+    amber) — sourced from the NEWEST reach_sample heartbeat (written every
+    10 minutes by the daemon cycle) via a dedicated newest-first query, WITH
+    its sample timestamp; a state must never age out of any buffer."""
     _STUB["reach"] = {"_source": {"ts": "2026-11-12T09:10:13+00:00",
-                                  "event": "reach_restored"}}
+                                  "inputs": {"reachable": True}}}
     d = wp.fetch_gridguard()["decision"]
     assert d["actor_reachable"] is True
+    assert d["actor_reachable_ts"] == "2026-11-12T09:10:13+00:00"
     q = _STUB.get("reach_query") or ""
     assert '"ts": "desc"' in q, q
-    assert "reach_blocked" in q and "reach_restored" in q, q
+    assert "reach_sample" in q, q
 
 
 def test_actor_reachable_false_after_a_blocked_transition(payload_env):
     _STUB["reach"] = {"_source": {"ts": "2026-11-10T19:45:57+00:00",
-                                  "event": "reach_blocked"}}
+                                  "inputs": {"reachable": False}}}
     d = wp.fetch_gridguard()["decision"]
     assert d["actor_reachable"] is False
+    assert d["actor_reachable_ts"] == "2026-11-10T19:45:57+00:00"
 
 
 def test_actor_reachable_absent_is_none_never_inferred(payload_env):
-    """Absence rule: no reach event in the journal → None → the page renders
-    NOTHING (the page never infers reachability in either direction)."""
+    """Absence rule: no reach sample yet → None → the page renders NOTHING
+    (the page never infers reachability in either direction)."""
     _STUB["reach"] = None
     d = wp.fetch_gridguard()["decision"]
     assert d["actor_reachable"] is None
+    assert d["actor_reachable_ts"] is None
