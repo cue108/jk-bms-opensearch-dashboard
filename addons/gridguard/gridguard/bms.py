@@ -642,6 +642,30 @@ class BmsSource:
         inputs = (hits[0].get("_source") or {}).get("inputs")
         return inputs if isinstance(inputs, dict) else None
 
+    def latest_reach_event(self) -> dict | None:
+        """Restart-window safety: the NEWEST reach transition
+        (reach_blocked / reach_restored) from the addon's OWN events index —
+        ONE bounded query (size 1, sort ts desc, no scan), same home as
+        latest_reserve_tier. The web payload renders the actor-reachable line
+        from this same trail; only the in-memory latch forgets it on a
+        restart, and the run() seed reloads it before the first tick.
+        Return = the newest doc's {ts, event}; honest None on query error or
+        no docs — never a fabricated state."""
+        body = {"size": 1, "sort": [{"ts": "desc"}],
+                "query": {"bool": {"filter": [
+                    {"terms": {"event": ["reach_blocked", "reach_restored"]}}]}},
+                "_source": ["ts", "event"]}
+        try:
+            hits = self._search(body, self.os_url, self.events_index,
+                                self.timeout).get("hits", {}).get("hits", [])
+        except Exception:
+            return None
+        if not hits:
+            return None
+        doc = hits[0].get("_source") or {}
+        event = doc.get("event")
+        return {"ts": doc.get("ts"), "event": event} if event else None
+
     def phase_evidence(self, since_iso: str) -> list[dict]:
         """Durable evidence for the day-scoped phase flags (restart seed).
         Events: grid_off (morning/eve OFF writes morning_done), night_over."""

@@ -6,7 +6,7 @@ import pytest
 from gridguard.bms import BmsError, BmsReading
 from gridguard.config import load_config
 from gridguard.learn import NightProfile
-from gridguard.main import AppState, RealDeps, tick
+from gridguard.main import AppState, RealDeps, restore_reach_latch, tick
 from gridguard.switchlink import ChannelError, CloudClient
 
 GOOD = {"TZ": "Europe/Madrid", "WINDOW_START": "09:00", "WINDOW_END": "22:00",
@@ -60,7 +60,8 @@ class FakeDeps:
                  cloud=True, solar_window=None, inventory_timers=None,
                  fail_read=False, fail_acts=False, profile=None, buckets=None,
                  sun_ok=True, sun_reason="test sun free", radiation_j=12e6,
-                 pack_v=PACK_V, reserve_tier_inputs=None, v_avg=PACK_V, ref=None):
+                 pack_v=PACK_V, reserve_tier_inputs=None, v_avg=PACK_V, ref=None,
+                 reach_trail=None):
         self.min_v, self.charge, self.remaining_ah = min_v, charge, remaining_ah
         self.pack_v = pack_v
         # the Wh-conversion voltage is a
@@ -93,6 +94,9 @@ class FakeDeps:
         # the drain gate's reality anchor: None =
         # the old world (the eve keeps its median; the gate holds conservatively)
         self.ref = ref
+        # restart seed input: the newest reach event's name in the cluster
+        # (None = no trail yet, str = 'reach_blocked' / 'reach_restored')
+        self.reach_trail = reach_trail
 
     # --- reads ---
     def read_state(self):
@@ -123,6 +127,11 @@ class FakeDeps:
         if isinstance(self.reserve_tier_inputs, Exception):
             raise self.reserve_tier_inputs
         return self.reserve_tier_inputs
+    def latest_reach_event(self):                        # restart seed
+        if isinstance(self.reach_trail, Exception):
+            raise self.reach_trail
+        return None if self.reach_trail is None else \
+            {"ts": "2026-11-16T07:00:00+01:00", "event": self.reach_trail}
     def night_profile(self): return self.profile            # edges → night_len (v4)
     def solar_day_prediction(self, target_date):            # Phase C: the eve's
         self.pred_calls += 1                               # horizon prediction ask
@@ -2082,3 +2091,18 @@ def test_redeploys_are_safe_because_persistent_state_is_read_fresh():
     cfg = load_config(GOOD)
     assert current_phase(datetime(2026, 11, 16, 0, 55), cfg,
                          False, True) is Phase.MORNING
+
+
+def test_restart_mid_outage_seeds_the_reach_trail_so_the_restoration_announces():
+    """Restart mid-outage: fresh AppState (latch False) while the cluster trail
+    still reads reach_blocked. The run() seed must reload that trail — without
+    it the restoration edge is lost forever, no reach_restored event is written,
+    and the page's actor-reachable line stays stuck on 'not reachable' all day
+    while the actor works."""
+    st = AppState()
+    deps = FakeDeps(remaining_ah=88.0, switch="on", reachable_flag=False,
+                    reach_trail="reach_blocked")
+    restore_reach_latch(st, deps)        # the run() seed before the first tick
+    deps.reachable_flag = True                                  # the uplink returns
+    tick(cfg, st, deps, D(10, 0))
+    assert any(e == "reach_restored" for e, _ in deps.audits)

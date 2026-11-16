@@ -1145,6 +1145,26 @@ def restore_phase_flags(st: AppState, deps, now: datetime, cfg) -> None:
         return
 
 
+def restore_reach_latch(st: AppState, deps) -> None:
+    """Restart seed for the reach-transition latch: the reach_blocked /
+    reach_restored announcements are edge-triggered on this in-memory flag,
+    while the web payload renders the actor-reachable line from the newest
+    reach event in the cluster. A restart mid-outage resets the flag to False,
+    so the restoration edge never fires and the trail the page reads stays on
+    reach_blocked. Reload the durable trail before the first tick; a query
+    failure leaves the default (crash-netted like every seed — a restart must
+    never fail on it)."""
+    try:
+        trail = deps.latest_reach_event()
+    except Exception:                        # noqa: BLE001 — boot safety
+        return
+    event = trail.get("event") if isinstance(trail, dict) else None
+    if event == "reach_blocked":
+        st.reach_blocked = True
+    elif event is None or event == "reach_restored":
+        st.reach_blocked = False
+
+
 def _update_reserve_tier(cfg: Config, st: AppState, deps) -> None:
     """Compute the weather-conditional RESERVE TIER from the rolling outlook
     and overwrite the latch (eve consult + every forecast/outlook revision).
@@ -1468,6 +1488,11 @@ class RealDeps:
         day_grid_on_pct); honest None on any failure (run()'s seed then keeps
         the 0 latch)."""
         return self.bms.latest_reserve_tier()
+
+    def latest_reach_event(self) -> dict | None:
+        """Restart seed: the newest reach transition from the cluster (same
+        home as latest_reserve_tier); honest None on any failure."""
+        return self.bms.latest_reach_event()
 
     def pack_v_avg(self) -> float | None:
         """The eve's Wh-conversion voltage is a cheap AVERAGE over the recent
@@ -1975,6 +2000,9 @@ def run(cfg: Config) -> None:
     # leave the phase stuck at MORNING (no eve roll → no night row in the
     # frontend). See restore_phase_flags.
     restore_phase_flags(st, deps, datetime.now(cfg.tz), cfg)
+    # and the reach-transition latch from the same trail the web payload
+    # reads — a restart mid-outage would otherwise lose the restoration edge.
+    restore_reach_latch(st, deps)
     # Web surface (page+payload+health) on a crash-netted daemon thread: a
     # bind/start failure prints one honest line and the worker loop goes on.
     from .webservice import start as _web_start
