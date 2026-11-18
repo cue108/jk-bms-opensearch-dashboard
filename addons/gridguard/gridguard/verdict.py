@@ -21,6 +21,8 @@ class EveVerdict(str, Enum):
     RESCUE_TIMER = "rescue_timer"       # failsafe timer programmed (verified)
     NIGHT_RELEASE = "night_release"     # ratio held → grid released for the night
     SAFE_CLEAR = "safe_clear"           # nothing armed: failsafe beyond horizon
+    EMPTY_BAND = "empty_band"           # no capacity above the floor: the
+                                        # cell-voltage guard owns the edge
     GRID_HOLD = "grid_hold"             # grid kept/joined live (no timer involved)
 
 

@@ -189,6 +189,12 @@ def hold_reason(available_wh: float | None, need_wh: float | None,
             f"{cfg.safety_factor:.1f}× night need {need_wh:.0f} Wh")
 
 
+# The reason the plan returns when the BMS values are exhausted (head ≤ 0):
+# the projection must not invent a crossing there — the cell-voltage
+# observation owns the edge. main.py dispatches the push on this label.
+REASON_OUT_OF_BAND = "out of band: cell-voltage observation"
+
+
 def plan_evening(now: datetime, available_wh: float | None,
                  need_wh: float | None, switch_state: str,
                  night_len_hours: float, cfg: Config,
@@ -324,7 +330,7 @@ def plan_evening(now: datetime, available_wh: float | None,
         # clamp above).
         if head <= 0:
             return TimerPlan(actions=[("none",
-                                       {"reason": "out of band: cell-voltage observation"})])
+                                       {"reason": REASON_OUT_OF_BAND})])
         if t_fire >= now + timedelta(hours=horizon):
             return TimerPlan(actions=[("none",
                                        {"reason": "battery carries the whole night"})])

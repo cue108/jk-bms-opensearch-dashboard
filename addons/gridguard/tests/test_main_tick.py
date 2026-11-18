@@ -580,6 +580,36 @@ def test_eve_failsafe_beyond_horizon_skips_timer():
     assert any("battery carries" in t for _, t in deps.pushes)
 
 
+def test_eve_empty_band_pushes_no_capacity_not_battery_carries():
+    # available0 (the BMS reports empty) → head≤0 → "none" with the
+    # out-of-band reason: the push must state the EMPTY truth and never
+    # claim the battery carries the loads; no timer, no act either way.
+    st = AppState(); st.morning_done = True
+    deps = FakeDeps(min_v=V400, remaining_ah=0.0, switch="off",
+                    inventory_timers=[], buckets=NEED800)
+    tick(cfg, st, deps, D(20, 10))
+    assert deps.acts == [] and not deps.plan_seen        # still no timer, no act
+    assert st.evening_verdict == "empty_band"
+    texts = [t for _k, t in deps.pushes]
+    assert any("no capacity" in t for t in texts)
+    assert not any("carries" in t for t in texts)
+
+
+def test_eve_empty_band_disarms_a_stale_return():
+    # a rescue return armed while the pack still had energy must be disarmed
+    # when the pack later reads empty (the same flip rule as rescue→carries)
+    st = AppState()
+    deps = FakeDeps(min_v=V400, remaining_ah=AH400, switch="off",
+                    inventory_timers=[], buckets=NEED300)
+    tick(cfg, st, deps, D(20, 10))                       # rescue armed
+    assert st.rescue_timer_set and st.evening_verdict == "rescue_timer"
+    deps.remaining_ah = 0.0                              # the pack is empty now
+    tick(cfg, st, deps, D(20, 20))
+    assert st.evening_verdict == "empty_band"
+    assert "disable_on_timers" in [a[0] for a in deps.acts]
+    assert st.rescue_timer_set is False
+
+
 def test_eve_failsafe_applied_then_released_final_honest():
     # timer armed at 20:10; grid ON again at FINAL → v5 spends AGAIN and re-arms
     # the return; FINAL honestly states the ACTUAL programmed fire

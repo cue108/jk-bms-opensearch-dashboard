@@ -19,7 +19,8 @@ def test_audit_whitelist_accepts_and_rejects(tmp_path):
 # night_release added; night_plan_armed(+_ideal): the final push leads with the
 # write-confirmed armed, the plan ideal rides last when it differs (both dicts);
 # manual_override recognizes a hand on the switch.
-KEYS = {"emergency_on", "low_capacity_on", "rescue_set", "safe_clear", "grid_off",
+KEYS = {"emergency_on", "low_capacity_on", "rescue_set", "safe_clear", "no_capacity",
+        "grid_off",
         "no_channel", "night_plan", "night_plan_armed", "night_plan_armed_ideal",
         "timer_fallback", "planner_set", "grid_hold",
         "night_release", "manual_override"}
@@ -28,6 +29,15 @@ def test_message_key_set_de_and_en():
     from gridguard.messages import MSG
     assert set(MSG["de"]) == KEYS
     assert set(MSG["en"]) == KEYS
+
+def test_no_capacity_message_states_the_empty_truth():
+    from gridguard.messages import MSG
+    assert "no capacity" in MSG["en"]["no_capacity"]
+    assert "keine Kapazit\u00e4t" in MSG["de"]["no_capacity"]
+    # the push journal caps at 60 chars — the key words must survive the cap
+    assert "no capacity" in MSG["en"]["no_capacity"][:60]
+    assert "keine Kapazit\u00e4t" in MSG["de"]["no_capacity"][:60]
+
 
 def test_push_title_localization():
     # the STORED kind is the stable English key, the ntfy display title stays

@@ -547,7 +547,9 @@ async function load(){
   const heroOn=!!D.grid_now;
   $("hero-state").textContent=heroOn?"GRID ON":"GRID OFF";
   $("hero-state").className="hero-state "+(heroOn?"on":"off");
-  $("hero-sub").textContent=(heroOn?"grid carries the loads":"battery + solar carry the loads")+
+  const capEmpty=D.available_wh!=null&&D.available_wh<=0;
+  $("hero-sub").textContent=(heroOn?"grid carries the loads":
+      capEmpty?"empty pack — no energy to carry":"battery + solar carry the loads")+
       " · since "+(D.grid_since?loc(D.grid_since):"—");
   const amp=D.last_current_a;
   $("hero-ev").textContent="pack "+(amp!=null?amp.toFixed(1)+" A":"—")+" · "+

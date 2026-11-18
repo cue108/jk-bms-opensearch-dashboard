@@ -64,3 +64,11 @@ def test_actor_reachability_line_on_the_first_card():
     assert ".hero-reach .st.ok" in PAGE and ".hero-reach .st.bad" in PAGE  # green / amber
     assert "position:absolute" in PAGE and "bottom:12px" in PAGE           # bottom-left
     assert "AR===true" in PAGE                       # strict absence handling
+
+
+def test_hero_sub_is_capacity_aware():
+    # GRID OFF with an empty pack must never claim the battery carries
+    # the loads; the ON claim and the full-pack OFF claim stay as they are
+    assert '"empty pack \u2014 no energy to carry"' in PAGE
+    assert '"grid carries the loads"' in PAGE
+    assert '"battery + solar carry the loads"' in PAGE
