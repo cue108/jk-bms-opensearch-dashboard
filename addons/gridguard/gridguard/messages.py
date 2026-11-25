@@ -3,6 +3,9 @@ MSG = {
     "de": {
         "emergency_on": "NOTSCHUTZ: Netz eingeschaltet (Zelle {min_v:.2f} V).",
         "rescue_set": "Nachtplan: Rettungs-Timer {time} gesetzt.",
+        # the empty pack's transition announcement: names the ACTUAL program
+        # time (≤ 60 chars — the push-journal cap must keep time + verdict)
+        "pack_empty": "Pack leer – Failsafe-Timer auf {time} gesetzt.",
         "safe_clear": "Nachtplan: Batterie trägt — nichts getan (Min {min_v:.2f} V, Trend {slope:+.3f} V/h).",
         "grid_off": "MAIN AUS: Rest {remaining:.1f} Ah, Solar {solar:.1f} A (SOC {soc} %).",
         "low_capacity_on": "AKKU TIEF: Netz eingeschaltet (Zellen {v} V korrigiert).",
@@ -31,6 +34,7 @@ MSG = {
     "en": {
         "emergency_on": "EMERGENCY: grid ON (cell {min_v:.2f} V).",
         "rescue_set": "Night plan: rescue timer {time} set.",
+        "pack_empty": "Pack empty — failsafe timer set for {time}.",
         "safe_clear": "Night plan: battery carries — nothing done (min {min_v:.2f} V, slope {slope:+.3f} V/h).",
         "grid_off": "MAIN OFF: {remaining:.1f} Ah left, {solar:.1f} A solar (SOC {soc} %).",
         "low_capacity_on": "LOW BATTERY: grid ON (cells {v} V corrected).",

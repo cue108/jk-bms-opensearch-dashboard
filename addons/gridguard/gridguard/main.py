@@ -204,6 +204,10 @@ class AppState:
     rescue_fallback: bool | None = None    # actual outcome of the grid-ON fallback
     last_read_fail_push: datetime | None = None   # throttle human spam, audit stays full
     reach_blocked: bool = False          # the reach-outage transition latch
+    pack_empty_pushed: bool = False      # one pack-empty push per empty episode
+                                         # (transition latch, reach-style: silent
+                                         # on later empty ticks, re-armed when the
+                                         # eve plans anything but the empty return)
     last_planned_fire: datetime | None = None     # WRITE-CONFIRMED armed (device
                                                   # truth — stamped by the executor;
                                                   # t_fire actually applied, today)
@@ -901,9 +905,16 @@ def _eve(cfg: Config, st: AppState, deps, now: datetime, reading,
                         # the length clamp may run on ANY measured span
                         # length (None → night_len exactly as before)
                         horizon_hours=horizon_len)
+    # the pack-empty push is a TRANSITION announcement — one per empty
+    # episode: re-arm the latch whenever this eve plans anything but the
+    # empty pack's imminent return.
+    if not (plan.actions and plan.actions[0][0] == "failsafe_timer"
+            and plan.actions[0][1].get("empty")):
+        st.pack_empty_pushed = False
     # the plan may carry MULTIPLE actions (spend + schedule) — the loop
     # dispatches each; every act narrates itself (transition-guarded push).
     for kind, data in (list(plan.actions) or [("none", {"reason": "empty plan"})]):
+        _pack_pushed = False
         if kind == "release_night":
             # the night spend is a discharge release too — gated by the SAME
             # reserve-tier rule: below the tier → no act, no verdict, no push
@@ -1041,6 +1052,29 @@ def _eve(cfg: Config, st: AppState, deps, now: datetime, reading,
                     st.last_planned_fire = data["at_local"]
                 # not ok / stamped-unknown → the last CONFIRMED armed survives —
                 # never overwrite device truth with an intention.
+            if data.get("empty") and not st.pack_empty_pushed:
+                # one pack-empty push per empty episode — it carries the
+                # ACTUAL program time: the device's standing fire when a
+                # program already exists, else the write-confirmed stamp,
+                # else the planned crossing. A failed write reports the
+                # failure instead (never a fake "set"), and this line
+                # replaces this tick's generic rescue_set / NO CHANNEL.
+                st.pack_empty_pushed = True
+                _pack_pushed = True
+                if not ok:
+                    deps.push("NO CHANNEL", msg(cfg.msg_lang, "no_channel",
+                                                action=kind))
+                else:
+                    if standing:
+                        _m = _cron_minutes(standing[0].get("atLocal"))
+                        _time = (f"{_m // 60:02d}:{_m % 60:02d}"
+                                 if _m is not None else data["fire_str"])
+                    else:
+                        _armed = data.get("armed_local")
+                        _time = (_armed.strftime("%H:%M") if _armed is not None
+                                 else data["fire_str"])
+                    deps.push("NIGHT PLAN", msg(cfg.msg_lang, "pack_empty",
+                                               time=_time))
         elif kind == "keep_grid":
             verdict = EveVerdict.GRID_HOLD
             ok = deps.apply_plan(plan)           # no write by design; audited with reason
@@ -1064,7 +1098,9 @@ def _eve(cfg: Config, st: AppState, deps, now: datetime, reading,
             st.evening_verdict = verdict.value
             if verdict is EveVerdict.SAFE_CLEAR:
                 st.rescue_fallback = None
-            if not ok:                               # honest failure signal, action named
+            if _pack_pushed:
+                pass                               # this tick's truth = the pack-empty line
+            elif not ok:                           # honest failure signal, action named
                 deps.push("NO CHANNEL", msg(cfg.msg_lang, "no_channel", action=kind))
             elif verdict is EveVerdict.NIGHT_RELEASE:   # the spend act (numbers ride along)
                 deps.push("NIGHT PLAN", msg(cfg.msg_lang, "night_release",

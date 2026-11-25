@@ -335,7 +335,10 @@ def plan_evening(now: datetime, available_wh: float | None,
             return TimerPlan(actions=[("failsafe_timer",
                                        {"at_local": t_fire,
                                         "timer": build_on_timer(t_fire, cfg.tz),
-                                        "fire_str": t_fire.strftime("%H:%M")})])
+                                        "fire_str": t_fire.strftime("%H:%M"),
+                                        # marks the empty-pack plan so the eve
+                                        # announces it exactly once
+                                        "empty": True})])
         if t_fire >= now + timedelta(hours=horizon):
             return TimerPlan(actions=[("none",
                                        {"reason": "battery carries the whole night"})])

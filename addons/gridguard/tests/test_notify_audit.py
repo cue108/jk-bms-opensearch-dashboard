@@ -19,7 +19,7 @@ def test_audit_whitelist_accepts_and_rejects(tmp_path):
 # night_release added; night_plan_armed(+_ideal): the final push leads with the
 # write-confirmed armed, the plan ideal rides last when it differs (both dicts);
 # manual_override recognizes a hand on the switch.
-KEYS = {"emergency_on", "low_capacity_on", "rescue_set", "safe_clear",
+KEYS = {"emergency_on", "low_capacity_on", "rescue_set", "pack_empty", "safe_clear",
         "grid_off",
         "no_channel", "night_plan", "night_plan_armed", "night_plan_armed_ideal",
         "timer_fallback", "planner_set", "grid_hold",
@@ -29,6 +29,14 @@ def test_message_key_set_de_and_en():
     from gridguard.messages import MSG
     assert set(MSG["de"]) == KEYS
     assert set(MSG["en"]) == KEYS
+
+def test_pack_empty_message_states_the_timer_within_the_journal_cap():
+    # the pack-empty push names the ACTUAL programmed time; the push journal
+    # caps at 60 chars — the time must survive the cap in both dicts
+    s = msg("de", "pack_empty", time="21:50")
+    assert "Pack leer" in s and "21:50" in s and len(s) <= 60
+    s2 = msg("en", "pack_empty", time="21:50")
+    assert "Pack empty" in s2 and "21:50" in s2 and len(s2) <= 60
 
 
 def test_push_title_localization():

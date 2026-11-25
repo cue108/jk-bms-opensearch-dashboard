@@ -617,6 +617,39 @@ def test_eve_empty_pack_keeps_the_armed_return():
     assert not any("no capacity" in t for _k, t in deps.pushes)
 
 
+def test_eve_empty_pack_pushes_the_empty_truth_exactly_once():
+    # one pack-empty push per empty episode (the reach-announcement latch
+    # philosophy): it carries the ACTUAL programmed timer time, IS this
+    # tick's single push (replacing the generic rescue_set line), and later
+    # empty ticks stay silent — never per-tick spam.
+    st = AppState(); st.morning_done = True
+    deps = FakeDeps(min_v=V400, remaining_ah=0.0, switch="off",
+                    inventory_timers=[], buckets=NEED800)
+    tick(cfg, st, deps, D(20, 10))
+    assert len(deps.pushes) == 1
+    title, text = deps.pushes[0]
+    assert title == "NIGHT PLAN" and "Pack empty" in text and "20:11" in text
+    tick(cfg, st, deps, D(20, 15))                      # still empty → silent
+    assert len(deps.pushes) == 1
+
+
+def test_eve_empty_pack_push_is_honest_when_no_timer_could_be_set():
+    # if the write does not deliver, the pack-empty line must say so instead
+    # of claiming a set timer — and it must fire even when the verdict
+    # itself does not change (rescue_timer → rescue_timer), where the
+    # generic transition guard stays silent.
+    st = AppState(); st.morning_done = True
+    deps = FakeDeps(min_v=V400, remaining_ah=AH400, switch="off",
+                    inventory_timers=[], buckets=NEED300)
+    tick(cfg, st, deps, D(20, 10))                       # verdict rescue_timer
+    deps.remaining_ah = 0.0                              # pack empties now
+    deps.apply_plan = lambda plan: False                 # the write does not deliver
+    tick(cfg, st, deps, D(20, 20))
+    assert deps.pushes and deps.pushes[-1][0] == "NO CHANNEL"
+    assert not any("Pack empty" in t or "gesetzt" in t
+                   for _k, t in deps.pushes[1:])         # never a fake "set" claim
+
+
 def test_eve_failsafe_applied_then_released_final_honest():
     # timer armed at 20:10; grid ON again at FINAL → v5 spends AGAIN and re-arms
     # the return; FINAL honestly states the ACTUAL programmed fire
