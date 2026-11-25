@@ -465,6 +465,22 @@ def test_blackout_reach_down_preserves_the_armed_timer_untouched():
     assert st.last_planned_fire is None
 
 
+def test_empty_pack_rewrites_to_the_next_cron_minute_never_a_dead_one():
+    """The pack empties in the pre-blackout tail while a LATER insurance is
+    armed: the re-estimation's crossing IS now (raw head 0), so the rewrite
+    must target the NEXT cron minute — the device never fires a minute that
+    already started (the dead-cron class), and this program IS the blackout
+    insurance."""
+    deps = NightDeps(ref=dict(REF_CLIP), remaining_ah=0.0)
+    st = AppState()
+    tick(cfg, st, deps, _at(29, 22, 30))
+    assert len(deps.applied) == 1
+    kind, data = deps.applied[0].actions[0]
+    assert kind == "failsafe_timer"
+    assert data["at_local"] == _at(29, 22, 31)
+    assert data["fire_str"] == "22:31"
+
+
 def test_night_without_reference_never_touches_the_timer():
     deps = NightDeps(ref=None, remaining_ah=718.5 / REF_PACK_V)
     tick(cfg, AppState(), deps, _at(30, 2, 0))

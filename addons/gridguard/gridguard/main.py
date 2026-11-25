@@ -12,7 +12,7 @@ from .learn import NightProfile, learn_profile, night_need_wh
 from .messages import msg, title
 from .notify import push as ntfy_push
 from .periods import night_windows
-from .planner import (REASON_OUT_OF_BAND, TimerPlan, build_on_timer,
+from .planner import (TimerPlan, build_on_timer,
                         hold_reason, local_cron,
                       night_floor_wh, plan_evening, reference_crossing)
 from .reach import reachable as _reachable
@@ -1046,10 +1046,6 @@ def _eve(cfg: Config, st: AppState, deps, now: datetime, reading,
             ok = deps.apply_plan(plan)           # no write by design; audited with reason
         else:                                     # "none": no timer programmed
             verdict, ok = EveVerdict.SAFE_CLEAR, True
-            if (data.get("reason") or "") == REASON_OUT_OF_BAND:
-                # the pack reads empty: never claim the battery carries —
-                # the cell-voltage guard owns the edge from here
-                verdict = EveVerdict.EMPTY_BAND
             if st.rescue_timer_set or any(is_rescue_timer(t) for t in timers):
                 # a verdict FLIP rescue_timer → carries must DISARM the
                 # previously armed return — else the stale timer still fires
@@ -1057,6 +1053,8 @@ def _eve(cfg: Config, st: AppState, deps, now: datetime, reading,
                 # from the fresh read covers a restart that lost the
                 # in-memory flag. Best-effort: the clear journals itself; on
                 # failure the flag stays True and the next eve tick retries.
+                # (The empty pack never lands here: it programs the imminent
+                # return, so its armed program is never "stale".)
                 if deps.act("disable_on_timers"):
                     st.rescue_timer_set = False
                     st.last_planned_fire = None
@@ -1064,7 +1062,7 @@ def _eve(cfg: Config, st: AppState, deps, now: datetime, reading,
 
         if verdict is not None and st.evening_verdict != verdict.value:   # transition guard drives PUSHES only
             st.evening_verdict = verdict.value
-            if verdict in (EveVerdict.SAFE_CLEAR, EveVerdict.EMPTY_BAND):
+            if verdict is EveVerdict.SAFE_CLEAR:
                 st.rescue_fallback = None
             if not ok:                               # honest failure signal, action named
                 deps.push("NO CHANNEL", msg(cfg.msg_lang, "no_channel", action=kind))
@@ -1072,10 +1070,6 @@ def _eve(cfg: Config, st: AppState, deps, now: datetime, reading,
                 deps.push("NIGHT PLAN", msg(cfg.msg_lang, "night_release",
                                            available=available_wh, need=need,
                                            factor=cfg.safety_factor))
-            elif verdict is EveVerdict.EMPTY_BAND:   # empty pack: the honest claim
-                deps.push("NIGHT PLAN", msg(cfg.msg_lang, "no_capacity",
-                                           min_v=(reading.min_cell_v if reading else None) or 0.0,
-                                           slope=_slope(samples)))
             elif verdict is EveVerdict.SAFE_CLEAR:
                 deps.push("NIGHT PLAN", msg(cfg.msg_lang, "safe_clear",
                                            min_v=(reading.min_cell_v if reading else None) or 0.0,

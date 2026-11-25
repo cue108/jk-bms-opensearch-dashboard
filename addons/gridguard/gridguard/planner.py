@@ -155,7 +155,12 @@ def reference_crossing(now: datetime, available_wh: float | None,
             or load_wh_h <= 0):
         return None
     head = max(0.0, available_wh - floor_wh)
-    return now + timedelta(hours=head / (load_wh_h * cfg.safety_factor))
+    t_fire = now + timedelta(hours=head / (load_wh_h * cfg.safety_factor))
+    # The device cron is minute-granular — never target a minute that already
+    # started (the device never fires it): an empty pack's crossing IS now,
+    # so the rewrite lands on the NEXT full minute and fires for sure.
+    _next_min = now.replace(second=0, microsecond=0) + timedelta(minutes=1)
+    return t_fire if t_fire >= _next_min else _next_min
 
 
 def ratio_ok(available_wh: float | None, need_wh: float | None,
@@ -189,12 +194,6 @@ def hold_reason(available_wh: float | None, need_wh: float | None,
             f"{cfg.safety_factor:.1f}× night need {need_wh:.0f} Wh")
 
 
-# The reason the plan returns when the BMS values are exhausted (head ≤ 0):
-# the projection must not invent a crossing there — the cell-voltage
-# observation owns the edge. main.py dispatches the push on this label.
-REASON_OUT_OF_BAND = "out of band: cell-voltage observation"
-
-
 def plan_evening(now: datetime, available_wh: float | None,
                  need_wh: float | None, switch_state: str,
                  night_len_hours: float, cfg: Config,
@@ -222,7 +221,10 @@ def plan_evening(now: datetime, available_wh: float | None,
        t_fire = now + max(0, available − floor) ÷ rate.
     2. OFF + crossing inside the learned night → failsafe_timer (the grid
        returns at the crossing; the battery carries the head); crossing
-       beyond → none (the battery carries the whole night).
+       beyond → none (the battery carries the whole night). head ≤ 0 (the
+       pack reads empty) → the crossing IS now → the same failsafe_timer:
+       the return is programmed, never refused (the actor is unreachable
+       overnight, so no voltage-based emergency grid-on can follow).
     3. ON + headroom above the floor AND a projected grid-off span of at
        least `release_min_span_min` (30 min; a shorter forecast keeps the
        grid ON, and an ON caused by an empty battery is never released to
@@ -321,16 +323,19 @@ def plan_evening(now: datetime, available_wh: float | None,
     # horizon_hours); night_len above stays the fallback divisor role
     horizon = horizon_hours if horizon_hours is not None else night_len_hours
     if switch_state == "off":
-        # OUT of the middle band (head ≤ 0, the BMS values exhausted) the
-        # plan WAITS — the cell-voltage observation owns the edge
-        # (`voltage_floor_hit` → the emergency, reach-gated; it can't act
-        # while the actor is offline = why the prediction pre-programs the
-        # middle band's crossings in advance). No premature rescue (the
-        # reserve below the BMS zero is real), no dead past-timer (the
-        # clamp above).
+        # head <= 0 (the BMS reports the pack empty): the crossing IS now.
+        # The eve programs the imminent return instead of refusing one — the
+        # eve works on the BMS Wh values alone (the middle band), and the
+        # voltage observation below 0 Wh belongs to the day rescue, which
+        # cannot act once the actor is unreachable overnight. t_fire is
+        # already clamped to the next full minute (never a dead past cron),
+        # so the device fires this return from its own clock across the
+        # blackout.
         if head <= 0:
-            return TimerPlan(actions=[("none",
-                                       {"reason": REASON_OUT_OF_BAND})])
+            return TimerPlan(actions=[("failsafe_timer",
+                                       {"at_local": t_fire,
+                                        "timer": build_on_timer(t_fire, cfg.tz),
+                                        "fire_str": t_fire.strftime("%H:%M")})])
         if t_fire >= now + timedelta(hours=horizon):
             return TimerPlan(actions=[("none",
                                        {"reason": "battery carries the whole night"})])

@@ -580,24 +580,30 @@ def test_eve_failsafe_beyond_horizon_skips_timer():
     assert any("battery carries" in t for _, t in deps.pushes)
 
 
-def test_eve_empty_band_pushes_no_capacity_not_battery_carries():
-    # available0 (the BMS reports empty) → head≤0 → "none" with the
-    # out-of-band reason: the push must state the EMPTY truth and never
-    # claim the battery carries the loads; no timer, no act either way.
+def test_eve_empty_pack_programs_the_return_timer():
+    # head <= 0 (the BMS reports the pack empty): the eve's crossing IS now
+    # and must be PROGRAMMED — the eve works on the BMS Wh values alone and
+    # the actor is unreachable overnight, so no voltage-based emergency grid
+    # on can follow (that is the day rescue's instrument). The push must
+    # never claim the battery carries the loads.
     st = AppState(); st.morning_done = True
     deps = FakeDeps(min_v=V400, remaining_ah=0.0, switch="off",
                     inventory_timers=[], buckets=NEED800)
     tick(cfg, st, deps, D(20, 10))
-    assert deps.acts == [] and not deps.plan_seen        # still no timer, no act
-    assert st.evening_verdict == "empty_band"
+    assert deps.plan_seen and deps.plan_seen[0][0] == "failsafe_timer"
+    on = deps.plan_seen[0][1][0][1]
+    assert on["fire_str"] == "20:11"       # clamped next full minute: imminent return
+    assert deps.acts == []                 # nothing to clear, nothing to switch
+    assert st.rescue_timer_set and st.evening_verdict == "rescue_timer"
     texts = [t for _k, t in deps.pushes]
-    assert any("no capacity" in t for t in texts)
     assert not any("carries" in t for t in texts)
 
 
-def test_eve_empty_band_disarms_a_stale_return():
-    # a rescue return armed while the pack still had energy must be disarmed
-    # when the pack later reads empty (the same flip rule as rescue→carries)
+def test_eve_empty_pack_keeps_the_armed_return():
+    # the pack empties AFTER the eve armed the return: the program must
+    # STAND — releasing it at 0 Wh would run the night's blackout window
+    # without any grid-ON safety (the actor is unreachable overnight, so the
+    # return can only ever come from the device-side program).
     st = AppState()
     deps = FakeDeps(min_v=V400, remaining_ah=AH400, switch="off",
                     inventory_timers=[], buckets=NEED300)
@@ -605,9 +611,10 @@ def test_eve_empty_band_disarms_a_stale_return():
     assert st.rescue_timer_set and st.evening_verdict == "rescue_timer"
     deps.remaining_ah = 0.0                              # the pack is empty now
     tick(cfg, st, deps, D(20, 20))
-    assert st.evening_verdict == "empty_band"
-    assert "disable_on_timers" in [a[0] for a in deps.acts]
-    assert st.rescue_timer_set is False
+    assert "disable_on_timers" not in [a[0] for a in deps.acts]
+    assert st.rescue_timer_set and st.evening_verdict == "rescue_timer"
+    assert st.last_planned_fire is not None              # the armed claim survives
+    assert not any("no capacity" in t for _k, t in deps.pushes)
 
 
 def test_eve_failsafe_applied_then_released_final_honest():

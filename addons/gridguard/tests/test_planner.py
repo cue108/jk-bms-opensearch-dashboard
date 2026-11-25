@@ -150,13 +150,15 @@ def test_case_off_schedule_math():
     assert on["timer"]["do"] == {"switch": "on"} and on["timer"]["enabled"] == 1
 
 
-def test_case_off_below_floor_waits_for_the_observation():
-    # available 0 → head ≤ 0 = OUT of the middle band (raw law: only the BMS
-    # zeros leave the band) — the plan WAITS for
-    # the cell-voltage observation (`voltage_floor_hit` → the emergency owns
-    # the edge), never a rescue and never a dead past-timer
+def test_case_off_below_floor_programs_the_imminent_return():
+    # available 0 → head ≤ 0: the crossing IS now — the eve PROGRAMS the
+    # imminent return (clamped to the next cron minute, never a dead past
+    # timer) instead of waiting: the eve works on the BMS Wh values alone
+    # and the actor is unreachable overnight, so the voltage observation
+    # cannot trigger a grid-on like during the day.
     plan = _plan(available=0.0, need=80.0, switch="off")
-    assert kinds(plan) == ["none"]
+    assert kinds(plan) == ["failsafe_timer"]
+    assert plan.actions[0][1]["at_local"] == NOW + timedelta(minutes=1)
 
 
 def test_case_off_beyond_horizon_battery_carries_all():
@@ -230,13 +232,15 @@ def test_reserve_floor_pct_raises_the_night_floor():
     tier_wh = 30.0 / 100.0 * 200.0 * 25.6
     assert tier_wh == pytest.approx(1536.0)
     # OFF: the base crossing sits inside the learned night (raw head); with
-    # the UPS tier (30 % SOC) the head (100 − 1536) clamps to zero = OUT of
-    # the band → the plan waits for the cell-voltage observation
+    # the UPS tier (30 % SOC) the head (100 − 1536) clamps to zero — the
+    # pack sits BELOW the band, so the imminent return is programmed
+    # (clamped to the next cron minute), never a refused timer
     base = _plan(available=100.0, need=100.0, switch="off")
     dt_h = (100.0 ) / (100.0 * 1.2 / 11.0)
     assert base.actions[0][1]["at_local"] == NOW + timedelta(hours=dt_h)
     tier = _tier_plan(reserve_floor_pct=30)
-    assert kinds(tier) == ["none"]
+    assert kinds(tier) == ["failsafe_timer"]
+    assert tier.actions[0][1]["at_local"] == NOW + timedelta(minutes=1)
     # ON: the base spends the stored solar; under the tier band NOTHING sits
     # above the reserve → keep_grid (nothing is released below the tier)
     assert kinds(_plan(available=100.0, need=100.0, switch="on"))[0] == "release_night"
@@ -296,22 +300,23 @@ def test_projection_under_thirty_minutes_keeps_the_grid_on():
     assert kinds(span) == ["release_night", "failsafe_timer"]
 
 
-def test_very_short_crossing_is_a_valid_clamped_timer_and_out_of_band_waits():
+def test_very_short_crossing_is_a_valid_clamped_timer_and_empty_pack_arms_too():
     """The tier/UPS band
     and the trivial `head ÷ rate` formula stay UNTOUCHED (raw head outside the
     UPS). The middle band's short crossing = a
     VALID honest timer (pre-programmed for the offline window —
     low_capacity_on is reach-gated), clamped to the NEXT cron minute so it
-    can never land in the past (the dead 21:24:07-for-21:24 class). Only OUT
-    of the band (head ≤ 0) the plan waits "none" for the cell-voltage
-    observation — no premature rescue."""
+    can never land in the past (the dead 21:24:07-for-21:24 class). head ≤ 0
+    (the pack reads empty) is the SAME imminent timer at the clamp — the
+    return is never refused."""
     # middle band, tiny raw head → the crossing = the imminent seconds → clamp +1 min
     clamped = _plan(available=1.0, need=1000.0, switch="off")
     assert kinds(clamped) == ["failsafe_timer"]
     assert clamped.actions[0][1]["at_local"] == NOW + timedelta(minutes=1)
-    # out of the band (head ≤ 0) → wait for the observation: no timer, no rescue
+    # empty pack (head ≤ 0) → the crossing IS now → the imminent timer
     oob = _plan(available=0.0, need=1000.0, switch="off")
-    assert kinds(oob) == ["none"]
+    assert kinds(oob) == ["failsafe_timer"]
+    assert oob.actions[0][1]["at_local"] == NOW + timedelta(minutes=1)
     # the middle band's honest short crossing stays a real, unclamped timer
     short = _plan(available=20.0, need=1000.0, switch="off")
     assert kinds(short) == ["failsafe_timer"]
