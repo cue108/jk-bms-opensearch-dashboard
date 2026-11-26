@@ -17,6 +17,7 @@ from .planner import (TimerPlan, build_on_timer,
                       night_floor_wh, plan_evening, reference_crossing)
 from .reach import reachable as _reachable
 from .reference import (audit_inputs as reference_audit_inputs,
+                        gate_reference,
                         reference_load as build_reference_load)
 from .solar_predict import solar_day_prediction as _solar_day_prediction
 from .switchlink import ChannelError, CloudClient, LanClient, deactivate_grid_timers
@@ -680,8 +681,29 @@ def _night_resolve(cfg: Config, st: AppState, deps, now: datetime) -> None:
     floor_next = _active_tier_day(cfg, deps, (now + timedelta(days=1)).date())
     if floor_today is None or floor_next is None:
         return
+    # the REFERENCE GATES apply to this rewrite exactly as to the eve's
+    # projection: a reference that fails them is replaced by the BMS live
+    # draw (on doubt the BMS wins) — and with no live draw there is no
+    # evaluation at all: the armed program stands (never a guessed rewrite).
+    g_wh, _gate = None, None
+    try:
+        g_wh, _gate = gate_reference(
+            ref, reading=reading, v_used=_v_anchor,
+            history=(deps.reference_history()
+                     if hasattr(deps, "reference_history") else None),
+            cfg=cfg)
+    except Exception:                  # noqa: BLE001 — consult-side rule
+        return                         # no gate decision → no write
+    if g_wh is None:
+        if _gate:
+            deps.audit("night_resolve", result="gated",
+                       inputs={"old_fire": f"{old_m // 60:02d}:{old_m % 60:02d}",
+                               "reasons": _gate["reasons"],
+                               "reference_wh_h": _gate["reference_wh_h"],
+                               "bms_wh_h": _gate["bms_wh_h"]})
+        return
     t_new = reference_crossing(
-        now, avail, ref["wh_h"], cfg,
+        now, avail, g_wh, cfg,
         full_ah=reading.full_ah if reading is not None else None,
         pack_v=reading.pack_v if reading is not None else None,
         reserve_floor_pct=floor_today,
@@ -703,8 +725,9 @@ def _night_resolve(cfg: Config, st: AppState, deps, now: datetime) -> None:
                inputs={"old_fire": f"{old_m // 60:02d}:{old_m % 60:02d}",
                        "new_fire": data["fire_str"],
                        "available_wh": round(avail, 1),
-                       "load_wh_h": ref["wh_h"],
-                       "deadband_min": WRITE_DEADBAND_MIN})
+                       "load_wh_h": g_wh,
+                       "deadband_min": WRITE_DEADBAND_MIN,
+                       **({"gate": _gate} if _gate else {})})
 
 
 def _eve(cfg: Config, st: AppState, deps, now: datetime, reading,
@@ -816,6 +839,21 @@ def _eve(cfg: Config, st: AppState, deps, now: datetime, reading,
     load_wh_h = _ref.get("wh_h") if isinstance(_ref, dict) else None
     if load_wh_h is not None and load_wh_h <= 0:
         load_wh_h = None               # a non-positive load proves nothing
+    # --- the REFERENCE GATES (Gate2 sanity + Gate1 BMS plausibility): the
+    # projection may only run on a reference that survives both — on doubt the
+    # BMS live draw wins, so the crossing then follows the pack's own
+    # until-empty prognosis instead of a contaminated window. A gate crash
+    # nets to None = the conservative median path, never an unvalidated rate.
+    _gate = None
+    try:
+        load_wh_h, _gate = gate_reference(
+            _ref, reading=reading, v_used=_v_used,
+            history=(deps.reference_history()
+                     if hasattr(deps, "reference_history") else None),
+            cfg=cfg)
+    except Exception as e:             # noqa: BLE001 — consult-side rule
+        deps.audit("gate_unavailable", result=str(e))
+        load_wh_h = None
     # --- the horizon SOURCE — measured (fresh only) | predicted | profile |
     # none. The prediction consult reads the outlook forecast_ok refreshed at
     # the PREVIOUS consult (the reserve tier's own weather transport — no
@@ -857,7 +895,10 @@ def _eve(cfg: Config, st: AppState, deps, now: datetime, reading,
                                      # never renders as state — solar_day_pred
                                      # carries the prediction)
                                      "onset_src": onset_src,
-                                     "safety": cfg.safety_factor})
+                                     "safety": cfg.safety_factor,
+                                     # the gate decision (present only when a
+                                     # gate replaced/rejected the reference)
+                                     **({"gate": _gate} if _gate else {})})
     # the sun gate: the eve release needs a good forecast too (conservative
     # on any missing data) — one fetch+ship per consult, verdict into the
     # ratio.
@@ -1595,6 +1636,18 @@ class RealDeps:
         self.audit("reference_load", inputs=reference_audit_inputs(ref))
         self._ref_cache = (today, ref)
         return ref
+
+    def reference_history(self) -> list | None:
+        """The newest `reference_load` audit events — Gate2's historical
+        comparison input (the reference being judged must not compare against
+        ITS OWN morning evaluation; gate_reference excludes that night).
+        Honest None on cluster failure: the gate then runs on its other legs
+        (band / grid-on / Gate1) — never a guess, never a crash into the
+        decision path."""
+        try:
+            return self.bms.reference_history(size=10)
+        except Exception:                  # noqa: BLE001 — consult-side rule
+            return None
 
     def solar_day_prediction(self, target_date: date) -> dict:
         """Predict the solar day and its onset for `target_date` from the

@@ -38,9 +38,27 @@ night date, every clip window, the Wh, the resulting Wh/h and the source.
 from __future__ import annotations
 
 import re
+import statistics
 from datetime import date, datetime, timedelta, tzinfo
 
 _MIN_CLIP_RE = re.compile(r"\d{1,2}:\d{2}")   # fire_str contract (payload mirror)
+
+# --- measured-current vocabulary (the reference's curve side) ---------------
+# GRID_NOISE_A mirrors night_buckets' GRID_ON threshold: |I| at/below it means
+# the grid carries the loads (battery idle), NOT the battery. The current curve
+# alone is the SWITCH-POINT detector (load <-> plateau = grid on/off, incl.
+# manual switch-ons the journal never saw); the LOAD profile itself is power
+# P(t) = U(t) x I(t) integrated over the load segments -> Wh.
+GRID_NOISE_A = 0.6
+# Below this draw the BMS until-empty prognosis carries no information (the
+# pack is idle/charging): Gate1 then simply has no BMS opinion to compare.
+BMS_GATE_MIN_DRAW_A = 0.5
+# A journal-"full" night whose curve shows more than this grid-on share of the
+# astronomical window is NOT full off-grid (display disclosure only).
+FULL_GRID_ON_TOLERANCE = 0.02
+# switch list cap for the audit/payload (a healthy night has a handful; a
+# flickering one must not bloat the event)
+MAX_SWITCHES = 16
 
 
 def _aware(dt: datetime, tz: tzinfo) -> datetime:
@@ -49,6 +67,81 @@ def _aware(dt: datetime, tz: tzinfo) -> datetime:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=tz)
     return dt.astimezone(tz)
+
+
+def _norm_row(row, tz: tzinfo):
+    """One series row → `(ts aware, remaining_ah, pack_v, pack_current)`.
+
+    Rows are 4-tuples since counter_series carries the current; legacy
+    3-tuples `(ts, ah, v)` (no current evidence) keep their slot with
+    `current = None` — the profile side then honestly reports 'no curve'."""
+    ts = _aware(row[0], tz)
+    ah = row[1] if len(row) > 1 else None
+    v = row[2] if len(row) > 2 else None
+    i = row[3] if len(row) > 3 else None
+    return (ts, ah, v, i)
+
+
+def classify_current(i, noise_a: float = GRID_NOISE_A) -> str:
+    """One sample's grid-state class from the CURRENT curve alone.
+
+    `load` = the battery carries the loads (real discharge, negative A),
+    `grid_on` = the ~0-A plateau (grid carries — INCLUDING a manual switch-on
+    the journal never saw), `charge` = positive A (solar/charge input, never
+    load), `unknown` = no current evidence (no claim in either direction)."""
+    if i is None:
+        return "unknown"
+    if i < -noise_a:
+        return "load"
+    if i <= noise_a:
+        return "grid_on"
+    return "charge"
+
+
+def load_profile(rows, *, noise_a: float = GRID_NOISE_A) -> dict | None:
+    """The LOAD profile of one window: power P(t) = U(t) x I(t) integrated
+    over the LOAD segments only (per-minute series → each load sample
+    contributes `−U·I/60` Wh — the cluster-math doctrine).
+
+    Returns `None` without a single load sample (nothing measurable); else
+    `{wh, hours, wh_h, load_min, grid_on_min, charge_min, zero_share,
+    switches}`:
+    * `wh` = the consumed energy of the window's load segments (Wh — the
+      unit of record; the Wh/h rate is derived as wh ÷ load hours);
+    * `zero_share` = grid-on minutes ÷ classified minutes (contamination
+      disclosure for the clip method);
+    * `switches` = `[{at, from, to}]` for every class transition — the
+      load↔plateau edges ARE the actor switch points (manual interventions
+      become visible in the measurement itself)."""
+    wh = 0.0
+    load_min = grid_on_min = charge_min = 0
+    switches: list[dict] = []
+    prev = None
+    for ts, v, i in rows:
+        kind = classify_current(i, noise_a) if v is not None else "unknown"
+        if kind == "load":
+            wh += -v * i / 60.0
+            load_min += 1
+        elif kind == "grid_on":
+            grid_on_min += 1
+        elif kind == "charge":
+            charge_min += 1
+        if kind == "unknown":
+            continue
+        if prev is not None and prev != kind:
+            switches.append({"at": ts.isoformat(timespec="minutes"),
+                             "from": prev, "to": kind})
+        prev = kind
+    if load_min <= 0:
+        return None
+    hours = load_min / 60.0
+    total = load_min + grid_on_min + charge_min
+    return {"wh": round(wh, 1), "hours": round(hours, 6),
+            "wh_h": round(wh / hours, 1),
+            "load_min": load_min, "grid_on_min": grid_on_min,
+            "charge_min": charge_min,
+            "zero_share": round(grid_on_min / total, 4) if total else 0.0,
+            "switches": switches[:MAX_SWITCHES]}
 
 
 def grid_off_windows(events, horizon_start, horizon_end, tz: tzinfo) -> list:
@@ -132,14 +225,23 @@ def grid_off_windows(events, horizon_start, horizon_end, tz: tzinfo) -> list:
 
 
 def _night_clips(sunset: datetime, sunrise: datetime, off_windows, samples,
-                 min_clip_min: float) -> list[dict]:
-    """One calendar night → its qualifying grid-OFF clip segments.
+                 min_clip_min: float, noise_a: float = GRID_NOISE_A) -> list[dict]:
+    """One calendar night → its qualifying measurement clips.
 
-    Per clip: boundary counter samples (last <= start, first >= end) give the
-    Ah delta; the mean pack V over the clip's own samples converts it to Wh
-    (segment Wh = ΔAh × V_mean). A clip is DISCARDED only when
-    it is too short, has no boundary/inside voltage evidence, or shows no
-    discharge at all (ΔAh <= 0 — the pure-house-load premise is broken)."""
+    With CURRENT evidence in the series the clip is the LOAD PROFILE of its
+    window: the current curve classifies every minute (load / grid-on /
+    charge), only load segments integrate to Wh (U x I x t), and the clip
+    carries the switch points — a manual grid-on inside the window therefore
+    EXCLUDES its plateau time instead of silently diluting the reference
+    (the `profile (label, not state)` gap closed by measurement).
+
+    Without current evidence (legacy 3-tuple series) the clip keeps the
+    counter method: boundary samples give the Ah delta, the clip's mean pack V
+    converts it to Wh (segment Wh = ΔAh × V_mean).
+
+    A clip is DISCARDED only when it is too short, has no usable evidence for
+    its method, or (counter method) shows no discharge at all (ΔAh <= 0 — the
+    pure-house-load premise is broken)."""
     clips = []
     for a, b in off_windows:
         s, e = max(a, sunset), min(b, sunrise)
@@ -150,34 +252,60 @@ def _night_clips(sunset: datetime, sunrise: datetime, off_windows, samples,
             continue
         before = after = None       # boundary counter samples (ts, Ah):
         inside_v = []                # last <= clip start / first >= clip end
-        for ts, ah, v in samples:
-            if s <= ts <= e and v is not None:
-                inside_v.append(v)   # the clip's own voltage evidence (V_mean)
+        prof_rows = []               # (ts, v, i) of the clip's own curve
+        for row in samples:
+            ts, ah, v, i = row
+            if s <= ts <= e:
+                if v is not None:
+                    inside_v.append(v)   # the clip's own voltage evidence
+                if i is not None:
+                    prof_rows.append((ts, v, i))
             if ah is None:
                 continue
             if ts <= s:
                 before = (ts, ah)
             elif after is None and ts >= e:
                 after = (ts, ah)
+        # --- the LOAD PROFILE path (current evidence present) --------------
+        prof = load_profile(prof_rows, noise_a=noise_a) if prof_rows else None
+        if prof is not None and prof["load_min"] >= min_clip_min:
+            clips.append({"start": s.isoformat(timespec="minutes"),
+                          "end": e.isoformat(timespec="minutes"),
+                          "wh": prof["wh"], "hours": prof["hours"],
+                          "kind": "load",
+                          "load_min": prof["load_min"],
+                          "grid_on_min": prof["grid_on_min"],
+                          "charge_min": prof["charge_min"],
+                          "switches": prof["switches"]})
+            continue
+        # --- the counter path (no/insufficient curve evidence) -------------
         if before is None or after is None or after[0] <= before[0]:
             continue                 # boundary unknown → the clip proves nothing
         delta_ah = before[1] - after[1]
         if delta_ah <= 0 or not inside_v:
             continue
         v_mean = sum(inside_v) / len(inside_v)
-        clips.append({"start": s.isoformat(timespec="minutes"),
-                      "end": e.isoformat(timespec="minutes"),
-                      "wh": round(delta_ah * v_mean, 1),
-                      "hours": round(hours, 6)})
+        clip = {"start": s.isoformat(timespec="minutes"),
+                "end": e.isoformat(timespec="minutes"),
+                "wh": round(delta_ah * v_mean, 1),
+                "hours": round(hours, 6)}
+        if prof is not None:         # contamination disclosure for Gate2
+            clip.update({"kind": "counter",
+                         "grid_on_min": prof["grid_on_min"],
+                         "load_min": prof["load_min"],
+                         "charge_min": prof["charge_min"]})
+        clips.append(clip)
     return clips
 
 
 def _covers_night(sunset: datetime, sunrise: datetime, off_windows, tz) -> bool:
     """TIER1 classifier: does the KNOWN grid-OFF
-    timeline cover the WHOLE solar night [sunset, sunrise] without a gap?
-    Any gap = grid-ON or UNKNOWN state inside the night → not a whole
+    timeline cover the WHOLE astronomical night [sunset, sunrise] without a
+    gap? Any gap = grid-ON or UNKNOWN state inside the night → not a whole
     off-grid night (grid-on learns nothing: the battery is isolated from the
-    loads; unknown earns no claim)."""
+    loads; unknown earns no claim). The measured current curve may still
+    CORRECT this label downward (a manual switch-on the journal never saw →
+    `full` = False in newest_reference); it is never raised without evidence."""
     segs = sorted((max(_aware(a, tz), sunset), min(_aware(b, tz), sunrise))
                   for a, b in off_windows)
     segs = [(a, b) for a, b in segs if b > a]
@@ -209,7 +337,8 @@ def newest_reference(nights, off_windows, samples, *, now=None,
     if not nights or not off_windows:
         return None
     tz = off_windows[0][0].tzinfo
-    norm = sorted((_aware(ts, tz), ah, v) for ts, ah, v in (samples or []))
+    norm = sorted((_norm_row(r, tz) for r in (samples or [])),
+                  key=lambda r: r[0])
     now_a = _aware(now, tz) if now is not None else None
     best = None
     best_hours = -1.0
@@ -226,10 +355,27 @@ def newest_reference(nights, off_windows, samples, *, now=None,
             continue
         nd = (night_date.date() if isinstance(night_date, datetime)
               else night_date)
-        entry = {"night": nd.isoformat(), "source": "clip", "clips": clips,
-                 "wh": wh, "wh_h": round(wh / hours, 1),
+        # a fully load-measured night = the load profile (U x I over the load
+        # segments); any counter-method clip keeps the entry's honest "clip"
+        # source (the gates decide which value the projection may use).
+        all_load = all(c.get("kind") == "load" for c in clips)
+        entry = {"night": nd.isoformat(),
+                 "source": "load_profile" if all_load else "clip",
+                 "clips": clips, "wh": wh, "wh_h": round(wh / hours, 1),
                  "min_clip_min": min_clip_min}
-        entry["full"] = _covers_night(s0, r0, off_windows, tz)  # display only
+        full = _covers_night(s0, r0, off_windows, tz)     # display disclosure
+        if all_load:
+            load_min = sum(c.get("load_min", 0) for c in clips)
+            grid_min = sum(c.get("grid_on_min", 0) for c in clips)
+            charge_min = sum(c.get("charge_min", 0) for c in clips)
+            total = load_min + grid_min + charge_min
+            entry["zero_share"] = round(grid_min / total, 4) if total else 0.0
+            entry["switches"] = [s for c in clips
+                                 for s in c.get("switches", [])][:MAX_SWITCHES]
+            # the journal label may claim gapless OFF while the CURVE saw the
+            # grid carry part of the night — measurement beats the label.
+            full = full and entry["zero_share"] <= FULL_GRID_ON_TOLERANCE
+        entry["full"] = full
         if hours > best_hours:                # more grid-off hours = more accurate
             best, best_hours = entry, hours
     return best
@@ -328,7 +474,7 @@ def reference_load(*, sun_times_fn, events_fn, series_fn, now, tz: tzinfo,
         if not isinstance(ev, dict):
             continue
         inputs = ev.get("inputs") or {}
-        if str(inputs.get("source")) == "clip" \
+        if str(inputs.get("source")) in ("clip", "load_profile") \
                 and isinstance(inputs.get("night"), str) \
                 and isinstance(inputs.get("wh_h"), (int, float)) \
                 and inputs.get("wh_h", 0) > 0:
@@ -353,4 +499,95 @@ def audit_inputs(ref: dict | None) -> dict:
         out["full"] = True
     if ref.get("held_ts"):                    # tier3 provenance (the held event)
         out["held_ts"] = ref["held_ts"]
+    if isinstance(ref.get("zero_share"), (int, float)):
+        # grid-on share of the astronomical window (curve measurement)
+        out["zero_share"] = ref["zero_share"]
+    if ref.get("switches"):
+        out["switches"] = ref["switches"]     # actor switch points from the curve
     return out
+
+
+def gate_reference(ref, *, reading=None, v_used=None, history=None, cfg=None):
+    """The two reference GATES for the crossing projection — the safety net
+    BEHIND the load profile. Returns `(wh_h, gate)`:
+
+    * `wh_h` = the effective rate (Wh/h) the projection must use — the
+      reference's own value when it passes both gates, else the BMS LIVE
+      power draw (`|I| x V`, the same anchor as `available`, so comparing the
+      two rates IS comparing the two prognoses: reference crossing vs the BMS
+      until-empty = remaining Ah ÷ current A), else honest `None` when the
+      reference is unusable and no live draw exists (caller keeps the
+      median/conservative path — never a guessed number);
+    * `gate` = `None` when the reference stands, else the disclosure dict
+      `{"reasons": [...], "reference_wh_h": ..., "bms_wh_h": ...}` (audited
+      with the decision).
+
+    Legs (all POLICY thresholds from config, tunable):
+    * Gate2a band — a night measurement outside the night-load band
+      (120–170 Wh/h) is a contaminated window, never a quiet night;
+    * Gate2b grid-on — a counter-method window that ran longer than
+      `reference_max_zero_share_pct` on grid measured NO house load;
+    * Gate2c history — the reference deviates more than
+      `reference_history_rel_pct` from the median of the HISTORICAL
+      reference values (the current night's own morning evaluation excluded);
+    * Gate1 plausibility — the reference-based prognosis diverges more than
+      `bms_prognosis_rel_pct` from the BMS until-empty prognosis.
+
+    SAFETY DIRECTION: on doubt the BMS live value wins."""
+    if not isinstance(ref, dict):
+        return None, None
+    wh_h = ref.get("wh_h")
+    if not isinstance(wh_h, (int, float)) or wh_h <= 0:
+        return None, None
+    wh_h = float(wh_h)
+    if cfg is None:                    # no config = no policy thresholds → no
+        return wh_h, None              # gate decision (the reference stands)
+    reasons: list[str] = []
+    # --- Gate2a: the night-load band --------------------------------------
+    if not (cfg.reference_min_wh_h <= wh_h <= cfg.reference_max_wh_h):
+        reasons.append(
+            f"reference {wh_h:.1f} Wh/h outside the "
+            f"{cfg.reference_min_wh_h:.0f}-{cfg.reference_max_wh_h:.0f} "
+            f"Wh/h night-load band")
+    # --- Gate2b: grid-on contamination of the measuring window ------------
+    zs = ref.get("zero_share")
+    if (ref.get("source") == "clip" and isinstance(zs, (int, float))
+            and zs * 100.0 > cfg.reference_max_zero_share_pct):
+        reasons.append(f"reference window is {zs * 100:.0f}% grid-on "
+                       f"(contaminated, no house load measured)")
+    # --- Gate2c: deviation from the historical reference values -----------
+    hist = [float(e["inputs"]["wh_h"])
+            for e in (history or [])
+            if isinstance(e, dict) and isinstance(e.get("inputs"), dict)
+            and isinstance(e["inputs"].get("wh_h"), (int, float))
+            and e["inputs"]["wh_h"] > 0
+            and str(e["inputs"].get("night")) != str(ref.get("night"))]
+    if hist:
+        med = float(statistics.median(hist))
+        if med > 0:
+            rel = abs(wh_h - med) / med * 100.0
+            if rel > cfg.reference_history_rel_pct:
+                reasons.append(
+                    f"reference deviates {rel:.0f}% from the historical "
+                    f"median {med:.1f} Wh/h")
+    # --- Gate1: BMS plausibility of the reference-based prognosis ---------
+    power = None
+    if (reading is not None and reading.charge_a is not None
+            and isinstance(v_used, (int, float)) and v_used > 0):
+        draw = abs(float(reading.charge_a))
+        if draw >= BMS_GATE_MIN_DRAW_A:
+            power = draw * float(v_used)
+    if power:
+        rel = abs(wh_h - power) / power * 100.0
+        if rel > cfg.bms_prognosis_rel_pct:
+            reasons.append(
+                f"reference prognosis deviates {rel:.0f}% from the BMS "
+                f"until-empty draw ({power:.0f} Wh/h)")
+    if not reasons:
+        return wh_h, None
+    gate = {"reasons": reasons,
+            "reference_wh_h": round(wh_h, 1),
+            "bms_wh_h": round(power, 1) if power else None}
+    if power:
+        return power, gate              # on doubt the BMS live value wins
+    return None, gate                   # rejected, no BMS value → honest None

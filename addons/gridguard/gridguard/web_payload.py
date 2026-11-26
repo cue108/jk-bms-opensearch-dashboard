@@ -876,7 +876,7 @@ def fetch_gridguard() -> dict:
     # renders nothing the journal cannot evidence — absence rule).
     rl_in = (plan.get("reference_load") or {}).get("inputs") or {}
     last_ref = None
-    if str(rl_in.get("source")) in ("clip", "held") \
+    if str(rl_in.get("source")) in ("clip", "load_profile", "held") \
             and isinstance(rl_in.get("night"), str) \
             and isinstance(rl_in.get("wh_h"), (int, float)):
         try:

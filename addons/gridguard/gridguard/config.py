@@ -110,6 +110,22 @@ class Config:
     reference_nights: int = 7
     reference_min_clip_min: int = 30
     reference_max_lookback_days: int = 365
+    # --- reference GATES (the safety net behind the load profile) — POLICY
+    # thresholds, env-tunable; on doubt the BMS live value wins.
+    # bms_prognosis_rel_pct = Gate1: divergence (relative %) between the
+    #   reference-based prognosis and the BMS until-empty draw above which the
+    #   BMS draw replaces the reference rate;
+    # reference_history_rel_pct = Gate2: divergence of the current reference
+    #   from the median of the HISTORICAL reference values;
+    # reference_min/max_wh_h = the night-load band (a measurement
+    #   outside it is a contaminated window, never a quiet night);
+    # reference_max_zero_share_pct = Gate2 grid-on contamination: a clip-based
+    #   reference whose measuring window ran this long on grid is discarded.
+    bms_prognosis_rel_pct: float = 25.0
+    reference_history_rel_pct: float = 30.0
+    reference_min_wh_h: float = 120.0
+    reference_max_wh_h: float = 170.0
+    reference_max_zero_share_pct: float = 10.0
     # a plan whose
     # projected grid-off span is SHORTER than this many minutes keeps the
     # GRID ON state (no release); the "grid is ON because the battery is too
@@ -220,5 +236,11 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
         reference_nights=int(e.get("REF_NIGHTS", "7")),
         reference_min_clip_min=int(e.get("REF_MIN_CLIP_MIN", "30")),
         reference_max_lookback_days=int(e.get("REF_MAX_LOOKBACK_DAYS", "365")),
+        # reference gates (tunable policy thresholds)
+        bms_prognosis_rel_pct=fnum("BMS_PROGNOSIS_REL_PCT", "25"),
+        reference_history_rel_pct=fnum("REFERENCE_HISTORY_REL_PCT", "30"),
+        reference_min_wh_h=fnum("REFERENCE_MIN_WH_H", "120"),
+        reference_max_wh_h=fnum("REFERENCE_MAX_WH_H", "170"),
+        reference_max_zero_share_pct=fnum("REFERENCE_MAX_ZERO_SHARE_PCT", "10"),
         release_min_span_min=int(e.get("RELEASE_MIN_SPAN_MIN", "30")),
     )

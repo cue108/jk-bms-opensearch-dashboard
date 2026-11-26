@@ -332,13 +332,15 @@ class NightDeps:
 
     def __init__(self, ref=None, reachable_flag=True, switch="off",
                  timers=None, remaining_ah=17.9625, pack_v=REF_PACK_V,
-                 v_avg=REF_PACK_V, full_ah=REF_FULL_AH, outlook=True):
+                 v_avg=REF_PACK_V, full_ah=REF_FULL_AH, outlook=True,
+                 charge=0.0):
         self.ref, self.reachable_flag = ref, reachable_flag
         self.switch = switch
         self.timers = list(timers) if timers is not None else [ON_TIMER_0414]
         self.remaining_ah, self.pack_v, self.v_avg, self.full_ah = \
             remaining_ah, pack_v, v_avg, full_ah
-        self.audits, self.pushes = [], []
+        self.charge = charge              # live pack current (+chg/−dsg) —
+        self.audits, self.pushes = [], []  # the reference gate's BMS draw
         self.applied, self.reads, self.bms_calls = [], 0, 0
         self.reachable_calls = 0
         self._with_outlook = outlook
@@ -362,7 +364,7 @@ class NightDeps:
 
     def bms_latest(self):
         self.bms_calls += 1
-        return BmsReading("t", None, None, 0.0, None, self.remaining_ah,
+        return BmsReading("t", None, None, self.charge, None, self.remaining_ah,
                           self.pack_v, full_ah=self.full_ah)
 
     def pack_v_avg(self): return self.v_avg
@@ -630,6 +632,25 @@ def test_payload_last_ref_line_from_the_clip_reference(payload_env):
     line = out["decision"]["last_ref"]
     assert line == "last_ref: Thu 29 Oct clip · 133 Wh/h"
     assert len(line) <= 60
+
+
+def test_payload_last_ref_line_from_the_load_profile_reference(payload_env):
+    # the U x I load-profile measurement renders with the same rate-first
+    # vocabulary, and its curve disclosures (grid-on share, switch points)
+    # ride the reference object into the payload
+    _STUB["ref_event"] = {"ts": "2026-11-26T07:05:00+00:00",
+                          "event": "reference_load",
+                          "inputs": {"source": "load_profile",
+                                     "night": "2026-11-25",
+                                     "wh_h": 158.4, "wh": 1259.6,
+                                     "full": True, "zero_share": 0.0,
+                                     "switches": [], "clips": [],
+                                     "min_clip_min": 30}}
+    out = wp.fetch_gridguard()
+    line = out["decision"]["last_ref"]
+    assert line == "last_ref: Wed 25 Nov full night · 158 Wh/h"
+    assert len(line) <= 60
+    assert out["decision"]["reference"]["zero_share"] == 0.0
 
 
 def test_payload_last_ref_median_fallback_line_with_the_model_rate(payload_env):

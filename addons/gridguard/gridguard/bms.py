@@ -585,10 +585,12 @@ class BmsSource:
 
     def counter_series(self, start: datetime, end: datetime) -> list:
         """Per-minute BMS counter docs
-        `(ts aware, remaining_ah, pack voltage)` over [start, end] — the clip
-        integration feed (ΔAh × V_mean per segment). Paged like samples_days
-        (search_after, size 10000, 15000-doc cap ≫ the default 5-night span);
-        docs missing the counter or the voltage keep their slot as None — the
+        `(ts aware, remaining_ah, pack voltage, pack current)` over [start, end]
+        — the reference feed: ΔAh × V_mean per segment AND the U × I load
+        profile (the current classifies load vs grid-on vs charge; P = U × I
+        integrated per minute gives the segment energy in Wh). Paged like
+        samples_days (search_after, size 10000, 15000-doc cap ≫ the default
+        5-night span); docs missing a field keep their slot as None — the
         reference layer treats unknown evidence as 'no clip', never as zero."""
         page_size, cap = 10000, 15000
         out: list = []
@@ -599,7 +601,7 @@ class BmsSource:
                               "gte": start.isoformat(),
                               "lte": end.isoformat()}}},
                           "_source": ["@timestamp", self.remaining_path,
-                                      "pack.voltage"]}
+                                      "pack.voltage", self.current_path]}
             if after is not None:
                 body["search_after"] = after
             resp = self._search(body, self.os_url, self.index, self.timeout)
@@ -611,7 +613,8 @@ class BmsSource:
                     continue
                 ts = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
                 out.append((ts, dig(src, self.remaining_path),
-                            dig(src, "pack.voltage")))
+                            dig(src, "pack.voltage"),
+                            dig(src, self.current_path)))
             if len(hits) < page_size:
                 break                          # short page = natural end
             if len(out) >= cap:
