@@ -21,11 +21,11 @@ import pytest
 from gridguard.bms import BmsReading
 
 try:
-    from gridguard.reference import newest_reference
+    from gridguard.reference import load_profile, newest_reference
     EXTRACT_MISSING = ""
 except ImportError as e:                       # pragma: no cover - RED guard
     EXTRACT_MISSING = str(e)
-    newest_reference = None
+    newest_reference = load_profile = None
 
 try:
     from gridguard.reference import gate_reference
@@ -276,10 +276,11 @@ def test_eve_programs_the_bms_crossing_not_the_carries_claim():
 
 
 # ---------------------------------------------------------------------------
-# The overnight re-estimation must apply the same gates: a contaminated
-# reference rewrites from the BMS draw.
+# The overnight re-estimation must apply the same gates — and, set-once,
+# never reprogram: the contaminated reference is judged (the skipped rewrite
+# discloses the gated rate) while the armed program stands untouched.
 # ---------------------------------------------------------------------------
-def test_night_resolve_rewrites_from_the_bms_draw_when_the_reference_is_contaminated():
+def test_night_resolve_gates_the_reference_but_never_reprograms():
     from test_reference_model import REFCFG, NightDeps, _at, _night_audit
     ref = dict(CONTAMINATED_REF)
     ref["zero_share"] = 0.43
@@ -288,12 +289,94 @@ def test_night_resolve_rewrites_from_the_bms_draw_when_the_reference_is_contamin
     st = AppState()
     st.night_over = True
     tick(REFCFG, st, deps, _at(29, 22, 30))
-    assert len(deps.applied) == 1
-    kind, data = deps.applied[0].actions[0]
-    assert kind == "failsafe_timer"
-    # 431.96 Wh available / (12.49 A x 13.011 V) = 2.658 h -> 01:09
-    assert data["fire_str"] == "01:09"
+    assert deps.applied == []                     # set-once: never reprograms
     audit = _night_audit(deps)
-    assert audit and audit[0]["inputs"]["load_wh_h"] == pytest.approx(
+    assert audit and audit[0]["result"] == "skipped"
+    assert audit[0]["inputs"]["reason"] == \
+        "program exists, reprogramming skipped"
+    assert audit[0]["inputs"]["old_fire"] == "04:14"
+    # the gate still judged the reference (on doubt the BMS draw wins)
+    assert audit[0]["inputs"]["load_wh_h"] == pytest.approx(
         12.49 * 13.011, rel=1e-3)
     assert audit[0]["inputs"].get("gate")
+
+
+# ---------------------------------------------------------------------------
+# MEASUREMENT-END RULE (owner): the off-grid load measurement runs only
+# while the battery carries the load; when the current falls below 3 A and
+# STAYS there for a minute, the measurement ends AT the falling sample
+# (backdated — not at the confirmation minute). The plateau itself never
+# integrates and the measurement NEVER resumes. The 0.6-A label threshold
+# (classify_current, the night_buckets mirror) stays a pure CLASSIFIER —
+# the two thresholds are separate rules and are tested separately below.
+# ---------------------------------------------------------------------------
+def test_load_measurement_ends_at_the_falling_sample_and_never_resumes():
+    _need_extract()
+    sunset = datetime(2026, 11, 20, 18, 0, tzinfo=TZ)
+    rows = []
+    for k in range(30):                       # 30 min carrying at13 V / -10 A
+        rows.append((sunset + timedelta(minutes=k), 13.0, -10.0))
+    rows.append((sunset + timedelta(minutes=30), 13.0, -2.0))   # the FALL (<3 A)
+    rows.append((sunset + timedelta(minutes=31), 13.0, -1.0))   # +1 min → confirmed
+    for k in range(32, 60):                   # the load returns — AFTER the end
+        rows.append((sunset + timedelta(minutes=k), 13.0, -10.0))
+    prof = load_profile(rows)
+    assert prof is not None
+    # the stop is stamped at the FALLING sample, backdated
+    assert prof["meas_end"] == (sunset + timedelta(minutes=30)).isoformat(
+        timespec="minutes")
+    # only the 30 minutes before the fall integrate: 30 x 13 V x 10 A / 60
+    assert prof["wh"] == pytest.approx(65.0, abs=0.01)
+    assert prof["hours"] == pytest.approx(0.5, abs=1e-6)
+    assert prof["meas_min"] == 30
+    # the LABELS keep running over the whole window (0.6-A classifier)
+    assert prof["load_min"] == 60
+
+
+def test_load_measurement_runs_exclusively_inside_the_astronomical_night():
+    _need_extract()
+    sunset = datetime(2026, 11, 20, 18, 0, tzinfo=TZ)
+    sunrise = datetime(2026, 11, 21, 7, 0, tzinfo=TZ)
+    nights = [(date(2026, 11, 20), sunset, sunrise)]
+    offs = [(sunset - timedelta(hours=8),      # the journal window is WIDER
+             sunrise + timedelta(hours=2))]    # than the night — the
+    rows = []                                  # astronomical bounds decide
+    for k in range(40, 0, -1):                 # daytime discharge BEFORE sunset
+        rows.append((sunset - timedelta(minutes=k), 50.0, 13.0, -10.0))
+    for k in range(60):                        # the in-night measurement
+        rows.append((sunset + timedelta(minutes=k), 50.0, 13.0, -10.0))
+    for k in range(1, 41):                     # daytime discharge AFTER sunrise
+        rows.append((sunrise + timedelta(minutes=k), 50.0, 13.0, -10.0))
+    ref = newest_reference(nights, offs, rows,
+                           now=sunrise + timedelta(hours=2), min_clip_min=30.0)
+    assert ref is not None
+    clip = ref["clips"][0]
+    # the clip window is EXACTLY sunset → sunrise
+    assert clip["start"] == sunset.isoformat(timespec="minutes")
+    assert clip["end"] == sunrise.isoformat(timespec="minutes")
+    # only the 60 in-night minutes measure: 60 x 13 V x 10 A / 60 = 130 Wh
+    # (the 80 daytime discharge minutes never enter the profile)
+    assert ref["wh"] == pytest.approx(130.0, abs=0.01)
+
+
+def test_label_threshold_and_measurement_stop_threshold_are_separate():
+    """The0.6-A LABEL and the 3-A MEASUREMENT-STOP are distinct rules: a
+    single below-3-A minute still labels 'load' (classifier) and stays part
+    of the running measurement (negative current = against the load) — only
+    a SUSTAINED minute below 3 A ends the measurement."""
+    _need_extract()
+    sunset = datetime(2026, 11, 20, 18, 0, tzinfo=TZ)
+    rows = []
+    for k in range(30):
+        rows.append((sunset + timedelta(minutes=k), 13.0, -10.0))
+    rows.append((sunset + timedelta(minutes=30), 13.0, -2.0))   # ONE minute <3 A
+    for k in range(31, 61):
+        rows.append((sunset + timedelta(minutes=k), 13.0, -10.0))
+    prof = load_profile(rows)
+    assert prof["load_min"] == 61             # the0.6-A label counts it as load
+    assert prof["meas_end"] is None           # the3-A stop needs the sustained minute
+    assert prof["meas_min"] == 61             # … so the measurement keeps running
+    # the negative minute IS part of the running measurement:
+    # 60 min x13 V x10 A + 1 min x13 V x2 A (wh is stored at 0.1 Wh)
+    assert prof["wh"] == pytest.approx(
+        60 * 13.0 * 10.0 / 60.0 + 13.0 * 2.0 / 60.0, abs=0.05)

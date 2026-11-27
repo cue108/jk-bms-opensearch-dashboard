@@ -10,7 +10,11 @@ from gridguard.main import AppState, RealDeps, restore_reach_latch, tick
 from gridguard.switchlink import ChannelError, CloudClient
 
 GOOD = {"TZ": "Europe/Madrid", "WINDOW_START": "09:00", "WINDOW_END": "22:00",
-        "EVE_START": "20:00", "SAFETY_FACTOR": "1.2",
+        "EVE_START": "20:00",
+        # test world: the single timer-write point is always open — the
+        # 21:00 schedule itself is pinned in test_set_once_timer.py
+        "TIMER_SET_AT": "00:00",
+        "SAFETY_FACTOR": "1.2",
         "OPENSEARCH_URL": "http://x", "BMS_INDEX": "i", "EWCLOUD_EMAIL": "a",
         "EWCLOUD_PASS": "b", "SW_MAIN_DEVICEID": "d", "SW_MAIN_DEVICEKEY": "k",
         "SW_MAIN_IP": "1.2.3.4", "NTFY_WEBHOOK": "https://n/t"}
@@ -417,10 +421,13 @@ def test_eve_release_night_runs_aus_collision_first():
     assert deps.acts[2][4] is not None                      # the retry's switch_off carries a reason
     assert deps.switch == "off" and deps.inventory_timers[0]["enabled"] == 0
     assert st.evening_verdict == "rescue_timer" and st.morning_done  # combo end state = armed return
-    # a SINGLE grid-on prediction: the standing
-    # program IS the prediction — kept (no rewrite), stamps ride the projection
+    # a SINGLE grid-on prediction: the standing program IS the night's
+    # program — kept (no rewrite); the armed stamp follows the DEVICE time
+    # (set-once: the projection stays the ideal, never the armed truth)
     assert any(e == "eve_snapshot_kept" for e, _ in deps.audits)
-    assert st.rescue_timer_set is True and st.last_planned_fire == FIRE_EVE
+    assert st.rescue_timer_set is True
+    assert st.last_planned_fire.strftime("%H:%M") == "04:00"  # the standing program
+    assert st.plan_ideal == FIRE_EVE                          # the projection = the ideal
     grid_off = [f for e, f in deps.audits if e == "grid_off"]
     assert grid_off and grid_off[0]["result"] == "ok"
     assert grid_off[0]["inputs"] == {"available_wh": AV400, "need_wh": 300.0,

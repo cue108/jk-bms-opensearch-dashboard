@@ -378,70 +378,61 @@ def _night_audit(deps):
     return [f for e, f in deps.audits if e == "night_resolve"]
 
 
-def test_blackout_recovery_0200_writes_the_new_crossing_and_audits_old_new():
+def test_blackout_recovery_0200_discloses_the_skipped_rewrite():
     """THE BLACKOUT-RECOVERY EXCEPTION — not the normal-night path (review F1).
 
-    02:00 local sits INSIDE the owner's WiFi blackout (reachable ≈False from
+    02:00 local sits INSIDE the WiFi blackout (reachable ≈False from
     ~23:00–08:00), and on a normal night night_over latched at ~22:00 → every
     post-midnight tick is Phase.MORNING (verdict.py) — 00:00–09:00
     re-estimation is structurally unreachable on a NORMAL night, correctly so
     (blackout preservation). This instant models the EXCEPTION: the link died
     before the22:00 probe (night_over never latched → phase stays NIGHT) and
     CONTACT RESUMES at 02:00. Armed 04:14, fresh available 718.5 Wh →
-    raw-head crossing 06:30 (718.5 ÷ 159.6 Wh/h = +4.50 h; > 20 min move)
-    → the full write path + audit.
-    The normal-night anti-drift workhorse is the EVE consult (the 19:01–
-    20:59Z drift fixture above); the pre-blackout 22:30 tail case below pins
-    THAT window."""
+    raw-head crossing 06:30 (718.5 ÷ 159.6 Wh/h = +4.50 h; > 20 min move) —
+    and SET-ONCE holds: the step evaluates and discloses the skipped
+    rewrite, the armed program stands, nothing is written."""
     deps = NightDeps(ref=dict(REF_CLIP), remaining_ah=718.5 / REF_PACK_V)
     st = AppState()
     tick(cfg, st, deps, _at(30, 2, 0))
-    expected = _at(30, 2, 0) + timedelta(hours=718.5 / (LOAD_REF * 1.2))
-    assert len(deps.applied) == 1
-    kind, data = deps.applied[0].actions[0]
-    assert kind == "failsafe_timer"
-    assert data["at_local"] == expected
-    assert data["fire_str"] == "06:30"
+    assert deps.applied == []                      # set-once: never reprograms
     audit = _night_audit(deps)
     assert len(audit) == 1
-    assert audit[0]["inputs"] == {"old_fire": "04:14", "new_fire": "06:30",
-                                  "available_wh": 718.5, "load_wh_h": LOAD_REF,
-                                  "deadband_min": 20}
-    assert audit[0].get("result") == "ok"
-    # the announced/plan fields follow the write truth (§27 machinery)
-    assert st.last_planned_fire == expected
-    assert st.plan_ideal == expected
+    assert audit[0]["result"] == "skipped"
+    assert audit[0]["inputs"] == {
+        "reason": "program exists, reprogramming skipped",
+        "old_fire": "04:14", "new_fire": "06:30",
+        "available_wh": 718.5, "load_wh_h": LOAD_REF, "deadband_min": 20}
+    # the announced/plan fields only ever follow a WRITE — none happened
+    assert st.last_planned_fire is None
+    assert st.plan_ideal is None
 
 
-def test_normal_night_tail_2230_re_estimates_and_writes():
+def test_normal_night_tail_2230_evaluates_but_never_reprograms():
     """F1 scoping pin — the NORMAL-night window of night_resolve: the pre-
     blackout NIGHT-phase tail after the eve close (22:30 local; night_over
     already latched by the reachable 22:00 probe — the phase stays NIGHT
     because t >= window_end wins BEFORE the night_over→MORNING branch of
-    verdict.py, which only flips t < window_start). Same write contract:
+    verdict.py, which only flips t < window_start). Same evaluation contract:
     armed 04:14, fresh available 1277.1 Wh → raw-head crossing 06:30
-    (1277.1 ÷ 159.6 Wh/h = +8.00 h; > 20 min)."""
+    (1277.1 ÷ 159.6 Wh/h = +8.00 h; > 20 min) — and SET-ONCE keeps the
+    program: the skipped rewrite is disclosed, nothing is written."""
     deps = NightDeps(ref=dict(REF_CLIP), remaining_ah=1277.1 / REF_PACK_V)
     st = AppState()
     st.night_over = True                      # latched by the reachable 22:00 probe
     tick(cfg, st, deps, _at(29, 22, 30))
-    expected = _at(29, 22, 30) + timedelta(hours=1277.1 / (LOAD_REF * 1.2))
     # phase truth: this tick IS a night tick …
     assert deps.audits[0] == ("tick", {"phase": "night"})
-    # … and the re-estimation ran the full write path
-    assert len(deps.applied) == 1
-    kind, data = deps.applied[0].actions[0]
-    assert kind == "failsafe_timer"
-    assert data["at_local"] == expected
-    assert data["fire_str"] == "06:30"
+    # … and the re-estimation ran, but set-once forbids the rewrite
+    assert deps.applied == []
     audit = _night_audit(deps)
     assert len(audit) == 1
-    assert audit[0]["inputs"] == {"old_fire": "04:14", "new_fire": "06:30",
-                                  "available_wh": 1277.1, "load_wh_h": LOAD_REF,
-                                  "deadband_min": 20}
-    assert audit[0].get("result") == "ok"
-    assert st.last_planned_fire == expected
-    assert st.plan_ideal == expected
+    assert audit[0]["result"] == "skipped"
+    assert audit[0]["inputs"] == {
+        "reason": "program exists, reprogramming skipped",
+        "old_fire": "04:14", "new_fire": "06:30",
+        "available_wh": 1277.1, "load_wh_h": LOAD_REF, "deadband_min": 20}
+    assert st.last_planned_fire is None
+    assert st.plan_ideal is None
 
 
 def test_deadband_fresh_crossing_within_20_min_writes_nothing():
@@ -467,20 +458,22 @@ def test_blackout_reach_down_preserves_the_armed_timer_untouched():
     assert st.last_planned_fire is None
 
 
-def test_empty_pack_rewrites_to_the_next_cron_minute_never_a_dead_one():
+def test_empty_pack_in_the_tail_never_reprograms_the_armed_insurance():
     """The pack empties in the pre-blackout tail while a LATER insurance is
-    armed: the re-estimation's crossing IS now (raw head 0), so the rewrite
-    must target the NEXT cron minute — the device never fires a minute that
-    already started (the dead-cron class), and this program IS the blackout
-    insurance."""
+    armed: the re-estimation's crossing IS now (raw head 0) — its projection
+    targets the NEXT cron minute (the dead-cron clamp, pinned on
+    reference_crossing in test_planner) — but SET-ONCE keeps the standing
+    insurance instead: the skipped rewrite discloses that projection, the
+    device program is untouched."""
     deps = NightDeps(ref=dict(REF_CLIP), remaining_ah=0.0)
     st = AppState()
     tick(cfg, st, deps, _at(29, 22, 30))
-    assert len(deps.applied) == 1
-    kind, data = deps.applied[0].actions[0]
-    assert kind == "failsafe_timer"
-    assert data["at_local"] == _at(29, 22, 31)
-    assert data["fire_str"] == "22:31"
+    assert deps.applied == []                      # the insurance is never rewritten
+    audit = _night_audit(deps)
+    assert len(audit) == 1 and audit[0]["result"] == "skipped"
+    assert audit[0]["inputs"]["new_fire"] == "22:31"   # the next-cron projection
+    assert audit[0]["inputs"]["old_fire"] == "04:14"
+    assert deps.timers == [ON_TIMER_0414]          # the program stands
 
 
 def test_night_without_reference_never_touches_the_timer():

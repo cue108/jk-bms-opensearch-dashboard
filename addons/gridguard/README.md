@@ -184,6 +184,7 @@ file below is the complete contract, defaults verbatim:
 | `WINDOW_START` | `09:00` | morning window opens: grid-release verdict starts (a WLAN return detected before `WINDOW_START` opens the window early) |
 | `WINDOW_END` | `22:00` | last intervention; until `WINDOW_START` the system is in NIGHT, inactive by design |
 | `EVE_START` | `20:00` | evening planning phase starts (safe/watch verdicts + timer management) |
+| `TIMER_SET_AT` | `21:00` | the single write point for the night's grid-ON program: before it the eve evaluates but never programs the timer; at/after it the program is set once — an armed program (addon-written or entered manually on the device) is never reprogrammed (set-once) |
 | `FINAL_OFFSET_MIN` | `5` | FINAL phase = `WINDOW_END` minus this many minutes: last read, plan frozen, end of interventions |
 | `WLAN_IFACE` | *(empty)* | host WLAN interface probed each tick: `operstate=up` = reachable — the gate for every write and every grid-off decision; empty = auto-discover the single interface |
 | `THRESH_DEEP` | `2.90` | deep-floor safety limit (V): any cell ≤ this → grid on immediately (every awake phase, incl. midday) |

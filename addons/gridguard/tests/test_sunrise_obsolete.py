@@ -35,7 +35,7 @@ from test_main_tick import D, INSUFF, PACK_V, SUFF, FakeDeps, buckets
 AVAIL_INC = 2341.8                     # eve available (counter × V_avg, live)
 NEED_INC = 2350.5                      # learned CLEAN-median need (live)
 INC = {"TZ": "Europe/Madrid", "WINDOW_START": "09:00", "WINDOW_END": "22:00",
-       "EVE_START": "20:00", "SAFETY_FACTOR": "1.0",
+       "EVE_START": "20:00", "TIMER_SET_AT": "00:00", "SAFETY_FACTOR": "1.0",
        "OPENSEARCH_URL": "http://x", "BMS_INDEX": "i", "EWCLOUD_EMAIL": "a",
        "EWCLOUD_PASS": "b", "SW_MAIN_DEVICEID": "d", "SW_MAIN_DEVICEKEY": "k",
        "SW_MAIN_IP": "1.2.3.4", "NTFY_WEBHOOK": "https://n/t"}

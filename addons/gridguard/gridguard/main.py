@@ -76,6 +76,19 @@ def is_rescue_timer(t: dict) -> bool:
             and t.get("enabled", 1) != 0)
 
 
+def armed_programs(timers: list) -> list:
+    """Every ENABLED grid-ON program in the device inventory — the SET-ONCE
+    anchor for the night's timer. A program counts no matter who wrote it:
+    this addon's own earlier write AND a manual program entered on the
+    device look identical here, and the DEVICE READ is the only source that
+    sees both (the addon journal only ever sees its own writes). Identity is
+    direction + state — same shape as the ensure-on dedup target — so
+    off-class/foreign timers never block programming the ON program."""
+    return [t for t in timers
+            if (t.get("do") or {}).get("switch") == "on"
+            and t.get("enabled", 1) != 0]
+
+
 def _cron_minutes(sig: str | None) -> int | None:
     """Minutes-of-day of a local 'M H * * *' signature; None when unparseable."""
     try:
@@ -209,6 +222,9 @@ class AppState:
                                          # (transition latch, reach-style: silent
                                          # on later empty ticks, re-armed when the
                                          # eve plans anything but the empty return)
+    timer_write_deferred: bool = False   # the timer decision waited for the
+                                         # single write point — ONE deferral
+                                         # line per eve, never per-tick dust
     last_planned_fire: datetime | None = None     # WRITE-CONFIRMED armed (device
                                                   # truth — stamped by the executor;
                                                   # t_fire actually applied, today)
@@ -246,6 +262,7 @@ def tick(cfg: Config, st: AppState, deps, now: datetime, *, probe_due: bool = Fa
         st.rescue_fallback = None
         st.last_planned_fire = None       # "set today" scope for the FINAL text
         st.plan_ideal = None              # same day scope as the armed
+        st.timer_write_deferred = False   # today's deferral line not yet journalled
         st.rescue_timer_set = deps.timer_exists()   # re-sync flag with device truth
     phase = current_phase(now, cfg, st.morning_done, st.night_over)
     deps.audit("tick", phase=phase.value)
@@ -623,12 +640,13 @@ def _night_resolve(cfg: Config, st: AppState, deps, now: datetime) -> None:
     ONE armed grid-ON timer exists (the same armed-state the eve reads):
     recompute t_fire = now + (avail − floor) ÷ (load × safety) from the fresh
     counter anchor (remaining_ah × V_avg-class, exactly how the eve builds
-    it). A move BEYOND WRITE_DEADBAND_MIN rewrites the device timer through
-    the same apply_plan/ensure_on path the eve uses (the write-confirmed
-    armed stamp → last_planned_fire/plan_ideal follow the write
-    truthfully); within the deadband → silent keep (apply_plan's own
-    within-deadband note never fires here because the step itself gates
-    BEFORE the write — the probe cadence must not dust the trail).
+    it). The estimate is DISCLOSED, never applied: an armed program —
+    whatever wrote it — is the night's program and is never reprogrammed
+    (set-once), so a move BEYOND WRITE_DEADBAND_MIN journals the skipped
+    rewrite (`night_resolve` result=skipped, reason "program exists,
+    reprogramming skipped") carrying the projection it would have written;
+    within the deadband the step stays silent (the probe cadence must not
+    dust the trail).
 
     BLACKOUT PRESERVATION: reach down → NOTHING happens — no read, no audit,
     no write: the armed timer IS the blackout insurance and is never touched.
@@ -669,9 +687,10 @@ def _night_resolve(cfg: Config, st: AppState, deps, now: datetime) -> None:
     avail = (reading.remaining_ah * _v_anchor
              if (reading is not None and reading.remaining_ah is not None
                  and _v_anchor is not None) else None)
-    # this step RE-PROGRAMS the armed timer — a crossing after midnight
+    # this step RE-ESTIMATES the armed timer — a crossing after midnight
     # carries the FIRING day's tier, never the latched window max of the
-    # programming day.
+    # programming day. The estimate is never APPLIED: set-once (below) keeps
+    # the armed program untouched.
     # the floor comes from the CLUSTER day-view (_active_tier_day, never the
     # window latch). BOTH candidate days unknown (cluster down / no doc) → NO
     # write at all: the armed timer — the last cluster-verified program —
@@ -714,16 +733,17 @@ def _night_resolve(cfg: Config, st: AppState, deps, now: datetime) -> None:
     move = crossing_move_min(old_sig, new_sig)
     if move is None or move <= WRITE_DEADBAND_MIN:
         return                                   # within the deadband → keep
-    data = {"at_local": t_new, "timer": build_on_timer(t_new, cfg.tz),
-            "fire_str": t_new.strftime("%H:%M")}
-    ok = deps.apply_plan(TimerPlan(actions=[("failsafe_timer", data)]))
-    if ok:
-        st.plan_ideal = t_new                     # intent after the rewrite
-        stamped = data.get("armed_local")         # … and the executor's device
-        st.last_planned_fire = stamped if stamped is not None else t_new   # truth
-    deps.audit("night_resolve", result="ok" if ok else "failed",
-               inputs={"old_fire": f"{old_m // 60:02d}:{old_m % 60:02d}",
-                       "new_fire": data["fire_str"],
+    # SET-ONCE: exactly one armed program exists here by construction (the
+    # device read above — this addon's own write and a manual device program
+    # are indistinguishable), so a rewrite would always overwrite an existing
+    # program: leave it untouched and disclose the skipped rewrite instead.
+    # The step therefore never reaches apply_plan — its whole write path is
+    # the skip disclosure above (no armed program → the len(armed) != 1 gate
+    # returned long before, so creation is structurally impossible here too).
+    deps.audit("night_resolve", result="skipped",
+               inputs={"reason": "program exists, reprogramming skipped",
+                       "old_fire": f"{old_m // 60:02d}:{old_m % 60:02d}",
+                       "new_fire": t_new.strftime("%H:%M"),
                        "available_wh": round(avail, 1),
                        "load_wh_h": g_wh,
                        "deadband_min": WRITE_DEADBAND_MIN,
@@ -826,8 +846,12 @@ def _eve(cfg: Config, st: AppState, deps, now: datetime, reading,
             and profile.array_offset_h is not None:
         edges = (profile.array_onset_h - profile.array_offset_h) % 24
         night_len = edges if edges > 0 else DEFAULT_NIGHT_LEN_H
-    # --- the REFERENCE-LOAD model: the measured house load of the newest
-    # qualifying calendar night (grid-OFF clip mean, Wh/h). ANY failure nets
+    # --- the REFERENCE-LOAD model: the ESTABLISHED load-profile value —
+    # evaluated at most once per local day (the sunrise evaluation of the
+    # newest qualifying night, journaled as the reference_load event) and
+    # consulted here as the STANDING value: the eve ticks never re-derive
+    # the profile — they consult it, the gates judge it, and only the write
+    # point programs from it. ANY failure nets
     # to None → the median method keeps the crossing (the RealDeps side audits
     # every real evaluation as the event class reference_load — source clip |
     # median_fallback — so the fallback marker exists WITHOUT this call
@@ -954,6 +978,9 @@ def _eve(cfg: Config, st: AppState, deps, now: datetime, reading,
         st.pack_empty_pushed = False
     # the plan may carry MULTIPLE actions (spend + schedule) — the loop
     # dispatches each; every act narrates itself (transition-guarded push).
+    verdict, ok = None, True     # plan defaults: a fully DEFERRED timer
+                                 # action (single write point) must leave
+                                 # no verdict and no push behind
     for kind, data in (list(plan.actions) or [("none", {"reason": "empty plan"})]):
         _pack_pushed = False
         if kind == "release_night":
@@ -1028,8 +1055,7 @@ def _eve(cfg: Config, st: AppState, deps, now: datetime, reading,
                                                  sun_ok, sun_reason))
                 if ok:
                     st.last_observed_switch = "on"   # override recognition baseline
-                elif not st.rescue_timer_set and not any(
-                        is_rescue_timer(t) for t in timers):
+                elif not st.rescue_timer_set and not armed_programs(timers):
                     # an eve ON decision that did not deliver must NEVER
                     # leave the night bare — arm the DEVICE-side timer
                     # (blackout insurance: fires from the device clock
@@ -1037,41 +1063,68 @@ def _eve(cfg: Config, st: AppState, deps, now: datetime, reading,
                     # failed direct attempt still signals itself (act()'s
                     # NO CHANNEL / verify audit + the push below).
                     _at = now + timedelta(minutes=2)
-                    _data = {"at_local": _at,
-                             "timer": build_on_timer(_at, cfg.tz),
-                             "fire_str": _at.strftime("%H:%M")}
-                    _ins = deps.apply_plan(
-                        TimerPlan(actions=[("failsafe_timer", _data)]))
-                    deps.audit("eve_bring_on_timer_fallback",
-                               result="ok" if _ins else "failed",
-                               inputs={"fire_str": _data["fire_str"],
-                                       "reason": "direct switch_on did not deliver"})
-                    if _ins:
-                        st.rescue_timer_set = True
-                        st.plan_ideal = _data["at_local"]        # intent
-                        st.last_planned_fire = (_data.get("armed_local")
-                                                or _data["at_local"])  # device stamp wins
+                    if now.time() < cfg.timer_set_at:
+                        # SINGLE WRITE POINT: no timer write before it — the
+                        # direct switch_on above keeps retrying every tick,
+                        # and this insurance arms at/after the write point.
+                        deps.audit("eve_bring_on_timer_fallback",
+                                   result="deferred",
+                                   inputs={"fire_str": _at.strftime("%H:%M"),
+                                           "reason": "single write point"})
+                    else:
+                        _data = {"at_local": _at,
+                                 "timer": build_on_timer(_at, cfg.tz),
+                                 "fire_str": _at.strftime("%H:%M")}
+                        _ins = deps.apply_plan(
+                            TimerPlan(actions=[("failsafe_timer", _data)]))
+                        deps.audit("eve_bring_on_timer_fallback",
+                                   result="ok" if _ins else "failed",
+                                   inputs={"fire_str": _data["fire_str"],
+                                           "reason": "direct switch_on did not deliver"})
+                        if _ins:
+                            st.rescue_timer_set = True
+                            st.plan_ideal = _data["at_local"]        # intent
+                            st.last_planned_fire = (_data.get("armed_local")
+                                                    or _data["at_local"])  # device stamp wins
         elif kind == "failsafe_timer":
+            # --- SINGLE WRITE POINT: before timer_set_at this eve tick
+            # evaluates (night_need / gates / plan above) but never
+            # programs — no write, no verdict latch, no push; the timer
+            # decision waits for the write point. Disclosed ONCE per eve
+            # (no per-tick trail dust).
+            if now.time() < cfg.timer_set_at:
+                if not st.timer_write_deferred:
+                    st.timer_write_deferred = True
+                    deps.audit("timer_write_deferred", inputs={
+                        "reason": "single write point",
+                        "write_at": cfg.timer_set_at.strftime("%H:%M"),
+                        "planned_fire": data["fire_str"]})
+                continue
             verdict = EveVerdict.RESCUE_TIMER
-            # an armed program on the device IS the night's prediction from
-            # the load-profile snapshot — keep it, never rewrite it every tick
-            # (a re-arm following the rebound-contaminated counter drifts and
-            # can land in the past). The standing program is the device truth
-            # and carries the stamps.
-            standing = [t for t in timers
-                        if (t.get("do") or {}).get("switch") == "on"
-                        and t.get("enabled", 1) != 0]
+            # --- SET-ONCE: an armed program on the device IS the night's
+            # program — written by this addon earlier OR entered manually on
+            # the device (the device read is the only source that sees both,
+            # and they are indistinguishable here). Keep it untouched; the
+            # stamps and the push carry the STANDING device time — the
+            # projection is the ideal, never the armed truth.
+            standing = armed_programs(timers)
             if standing:
                 st.rescue_timer_set = True
-                # stamps ride the PROJECTION (the card's ideal; the device
-                # truth lives in the audit's standing field) — no cron parsing
-                st.plan_ideal = data["at_local"]
-                st.last_planned_fire = data["at_local"]
+                st.plan_ideal = data["at_local"]    # the card's ideal
+                _m = _cron_minutes(standing[0].get("atLocal"))
+                if _m is not None:
+                    # armed truth = what the DEVICE holds (same date anchor
+                    # as the executor's within-deadband stamp)
+                    st.last_planned_fire = data["at_local"].replace(
+                        hour=_m // 60, minute=_m % 60, second=0, microsecond=0)
+                    data["fire_str"] = f"{_m // 60:02d}:{_m % 60:02d}"
                 ok = True
                 deps.audit("eve_snapshot_kept",
                            inputs={"standing": standing[0].get("atLocal"),
                                    "projected": data["at_local"].isoformat(
-                                       timespec="minutes")})
+                                       timespec="minutes"),
+                                   "reason": "program exists, "
+                                             "reprogramming skipped"})
             else:
                 ok = deps.apply_plan(plan)           # the existing ensure-on programming path
                 st.rescue_timer_set = ok             # device truth from the executor's read-back

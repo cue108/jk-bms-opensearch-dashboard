@@ -24,6 +24,10 @@ class Config:
     window_start: dtime
     window_end: dtime
     eve_start: dtime
+    timer_set_at: dtime                # the SINGLE write point for the night's
+                                       # grid-ON program: timer programming only
+                                       # at/after this clock time; an armed
+                                       # program is never reprogrammed (set-once)
     final_offset_min: int
     os_url: str
     bms_index: str
@@ -161,6 +165,9 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
     if not (window_start < window_end):
         raise ConfigError("WINDOW_START must be earlier than WINDOW_END (no midnight wrap)")
     eve_start = _ptime("EVE_START", e.get("EVE_START", "20:00"))
+    # the single nightly write point for the grid-ON program (set-once rule:
+    # before it no timer write happens, after it an armed program stands)
+    timer_set_at = _ptime("TIMER_SET_AT", e.get("TIMER_SET_AT", "21:00"))
     # the ACTOR's WiFi-outage hours: inside
     # this window NO path to the actor exists — the floor functions must know.
     # NO blackout knobs — a usage-variable
@@ -188,6 +195,7 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
 
     return Config(
         tz=tz, window_start=window_start, window_end=window_end, eve_start=eve_start,
+        timer_set_at=timer_set_at,
         final_offset_min=int(e.get("FINAL_OFFSET_MIN", "5")),
         os_url=e["OPENSEARCH_URL"].rstrip("/"), bms_index=e["BMS_INDEX"],
         bms_cell_fields=tuple(x for x in e.get("BMS_CELL_FIELDS", "v1,v2,v3,v4,v5,v6,v7,v8").split(",") if x),

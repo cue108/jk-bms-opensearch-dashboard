@@ -50,6 +50,13 @@ _MIN_CLIP_RE = re.compile(r"\d{1,2}:\d{2}")   # fire_str contract (payload mirro
 # manual switch-ons the journal never saw); the LOAD profile itself is power
 # P(t) = U(t) x I(t) integrated over the load segments -> Wh.
 GRID_NOISE_A = 0.6
+# MEAS_STOP_A is the MEASUREMENT-STOP threshold — a SEPARATE rule from the
+# GRID_NOISE_A label above (never confuse the two): while the battery carries
+# the load the off-grid measurement runs; when the current falls below this
+# magnitude and STAYS there for the next sample (one minute on the per-minute
+# ingest), the measurement ENDS — backdated to the falling sample. The
+# plateau itself never integrates and the measurement never resumes.
+MEAS_STOP_A = 3.0
 # Below this draw the BMS until-empty prognosis carries no information (the
 # pack is idle/charging): Gate1 then simply has no BMS opinion to compare.
 BMS_GATE_MIN_DRAW_A = 0.5
@@ -88,7 +95,11 @@ def classify_current(i, noise_a: float = GRID_NOISE_A) -> str:
     `load` = the battery carries the loads (real discharge, negative A),
     `grid_on` = the ~0-A plateau (grid carries — INCLUDING a manual switch-on
     the journal never saw), `charge` = positive A (solar/charge input, never
-    load), `unknown` = no current evidence (no claim in either direction)."""
+    load), `unknown` = no current evidence (no claim in either direction).
+
+    The ±noise_a threshold is the pure CLASSIFIER: segment labels, switch
+    points and contamination shares. It is NOT the measurement stop — that is
+    load_profile's separate MEAS_STOP_A rule (3 A, sustained, backdated)."""
     if i is None:
         return "unknown"
     if i < -noise_a:
@@ -98,46 +109,95 @@ def classify_current(i, noise_a: float = GRID_NOISE_A) -> str:
     return "charge"
 
 
-def load_profile(rows, *, noise_a: float = GRID_NOISE_A) -> dict | None:
+def load_profile(rows, *, noise_a: float = GRID_NOISE_A,
+                 stop_a: float = MEAS_STOP_A) -> dict | None:
     """The LOAD profile of one window: power P(t) = U(t) x I(t) integrated
     over the LOAD segments only (per-minute series → each load sample
     contributes `−U·I/60` Wh — the cluster-math doctrine).
 
-    Returns `None` without a single load sample (nothing measurable); else
-    `{wh, hours, wh_h, load_min, grid_on_min, charge_min, zero_share,
-    switches}`:
-    * `wh` = the consumed energy of the window's load segments (Wh — the
-      unit of record; the Wh/h rate is derived as wh ÷ load hours);
+    MEASUREMENT RULES (two thresholds, separate on purpose):
+    * the WINDOW comes from the caller — the clips are cut to the
+      astronomical night [sunset, sunrise] (_night_clips), so the profile is
+      measured exclusively inside the astronomical night;
+    * the measurement runs while the battery shows load (negative current)
+      and ENDS at the first sample whose current falls below `stop_a` (3 A)
+      and stays there for the next sample — one minute on the per-minute
+      ingest. The stop is stamped BACKDATED at the falling sample
+      (`meas_end`): the plateau and everything after it never integrate and
+      the measurement NEVER resumes;
+    * `noise_a` (0.6 A) stays the pure classifier: labels keep running over
+      the whole window (switch points, contamination shares) — classifying
+      is not measuring.
+
+    Returns `None` without a measured load minute (nothing measurable); else
+    `{wh, hours, wh_h, meas_min, meas_end, load_min, grid_on_min, charge_min,
+    zero_share, switches}`:
+    * `wh` = the consumed energy of the MEASURED window (Wh — the unit of
+      record; `hours`/`wh_h` derive from the measured minutes);
+    * `meas_min` / `meas_end` = the measured span and its backdated end;
     * `zero_share` = grid-on minutes ÷ classified minutes (contamination
       disclosure for the clip method);
     * `switches` = `[{at, from, to}]` for every class transition — the
       load↔plateau edges ARE the actor switch points (manual interventions
       become visible in the measurement itself)."""
+    # --- the measurement window, decided BEFORE the integration pass:
+    # start = the first load-classified sample (the battery shows load);
+    # end (exclusive) = the first below-stop_a fall confirmed by the next
+    # sample one minute later — backdated to the falling sample itself.
+    start_idx = None
+    end_idx = None
+    for idx, (ts, v, i) in enumerate(rows):
+        if i is None:
+            continue                        # no current evidence — never decides
+        if end_idx is not None:
+            break
+        kind = classify_current(i, noise_a) if v is not None else "unknown"
+        if start_idx is None:
+            if kind == "load":
+                start_idx = idx             # the battery shows load → measuring
+            continue                        # (grid still on → nothing measured yet)
+        if i <= -stop_a:
+            continue                        # still carrying at >= stop_a
+        # the current fell below stop_a — confirmed when the NEXT sample is
+        # still below stop_a one minute later (the per-minute ingest contract)
+        nxt = rows[idx + 1] if idx + 1 < len(rows) else None
+        if nxt is not None and nxt[2] is not None and nxt[2] > -stop_a \
+                and (nxt[0] - ts) >= timedelta(minutes=1):
+            end_idx = idx                   # END at the falling sample (backdated)
+    # --- labels over the WHOLE window; energy only inside the window ----
     wh = 0.0
     load_min = grid_on_min = charge_min = 0
+    meas_min = 0
     switches: list[dict] = []
     prev = None
-    for ts, v, i in rows:
+    for idx, (ts, v, i) in enumerate(rows):
         kind = classify_current(i, noise_a) if v is not None else "unknown"
         if kind == "load":
-            wh += -v * i / 60.0
             load_min += 1
         elif kind == "grid_on":
             grid_on_min += 1
         elif kind == "charge":
             charge_min += 1
+        # the measured energy: load-classified samples inside the window
+        # (start = the first load sample by construction; the stop cuts here)
+        if kind == "load" and (end_idx is None or idx < end_idx):
+            wh += -v * i / 60.0
+            meas_min += 1
         if kind == "unknown":
             continue
         if prev is not None and prev != kind:
             switches.append({"at": ts.isoformat(timespec="minutes"),
                              "from": prev, "to": kind})
         prev = kind
-    if load_min <= 0:
+    if meas_min <= 0:
         return None
-    hours = load_min / 60.0
+    hours = meas_min / 60.0
     total = load_min + grid_on_min + charge_min
     return {"wh": round(wh, 1), "hours": round(hours, 6),
             "wh_h": round(wh / hours, 1),
+            "meas_min": meas_min,
+            "meas_end": (rows[end_idx][0].isoformat(timespec="minutes")
+                         if end_idx is not None else None),
             "load_min": load_min, "grid_on_min": grid_on_min,
             "charge_min": charge_min,
             "zero_share": round(grid_on_min / total, 4) if total else 0.0,
@@ -228,20 +288,29 @@ def _night_clips(sunset: datetime, sunrise: datetime, off_windows, samples,
                  min_clip_min: float, noise_a: float = GRID_NOISE_A) -> list[dict]:
     """One calendar night → its qualifying measurement clips.
 
+    THE WINDOW IS THE ASTRONOMICAL NIGHT: every clip is cut to
+    [max(off_window, sunset), min(off_window, sunrise)] — the load-profile
+    measurement runs exclusively inside sunset → sunrise (the weather sun
+    times), so no daytime sample ever enters a clip whatever the journal
+    window says.
+
     With CURRENT evidence in the series the clip is the LOAD PROFILE of its
     window: the current curve classifies every minute (load / grid-on /
-    charge), only load segments integrate to Wh (U x I x t), and the clip
-    carries the switch points — a manual grid-on inside the window therefore
-    EXCLUDES its plateau time instead of silently diluting the reference
-    (the `profile (label, not state)` gap closed by measurement).
+    charge), the measurement stops at the first sustained fall below 3 A
+    (backdated — load_profile's MEAS_STOP_A rule), only the measured load
+    segments integrate to Wh (U x I x t), and the clip carries the switch
+    points — a manual grid-on inside the window therefore EXCLUDES its
+    plateau time instead of silently diluting the reference (the `profile
+    (label, not state)` gap closed by measurement).
 
     Without current evidence (legacy 3-tuple series) the clip keeps the
     counter method: boundary samples give the Ah delta, the clip's mean pack V
     converts it to Wh (segment Wh = ΔAh × V_mean).
 
-    A clip is DISCARDED only when it is too short, has no usable evidence for
-    its method, or (counter method) shows no discharge at all (ΔAh <= 0 — the
-    pure-house-load premise is broken)."""
+    A clip is DISCARDED only when its MEASURED span is too short (the load
+    path qualifies on `meas_min` — post-stop labels never pad a window), it
+    has no usable evidence for its method, or (counter method) shows no
+    discharge at all (ΔAh <= 0 — the pure-house-load premise is broken)."""
     clips = []
     for a, b in off_windows:
         s, e = max(a, sunset), min(b, sunrise)
@@ -268,7 +337,7 @@ def _night_clips(sunset: datetime, sunrise: datetime, off_windows, samples,
                 after = (ts, ah)
         # --- the LOAD PROFILE path (current evidence present) --------------
         prof = load_profile(prof_rows, noise_a=noise_a) if prof_rows else None
-        if prof is not None and prof["load_min"] >= min_clip_min:
+        if prof is not None and prof["meas_min"] >= min_clip_min:
             clips.append({"start": s.isoformat(timespec="minutes"),
                           "end": e.isoformat(timespec="minutes"),
                           "wh": prof["wh"], "hours": prof["hours"],

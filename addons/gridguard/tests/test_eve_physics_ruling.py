@@ -44,7 +44,7 @@ RATE_W = NEED_WH / 11.0                 # modeled rate: safety 1.0 × need ÷ 11
 # fixture cfg: host .env truth (SAFETY_FACTOR=1.0), the fixture uses the real
 # pack voltage — the observed numbers must run on their own arithmetic
 INC = {"TZ": "Europe/Madrid", "WINDOW_START": "09:00", "WINDOW_END": "22:00",
-       "EVE_START": "20:00", "SAFETY_FACTOR": "1.0",
+       "EVE_START": "20:00", "TIMER_SET_AT": "00:00", "SAFETY_FACTOR": "1.0",
        "OPENSEARCH_URL": "http://x", "BMS_INDEX": "i", "EWCLOUD_EMAIL": "a",
        "EWCLOUD_PASS": "b", "SW_MAIN_DEVICEID": "d", "SW_MAIN_DEVICEKEY": "k",
        "SW_MAIN_IP": "1.2.3.4", "NTFY_WEBHOOK": "https://n/t"}
@@ -168,7 +168,8 @@ def test_available_is_counter_times_voltage_average_exact_numbers():
     deps = FakeDeps(min_v=3.30, charge=0.0, remaining_ah=12.0, switch="off",
                     inventory_timers=[], buckets=NEED300,
                     pack_v=PACK_V_REAL, v_avg=13.05)
-    tick(cfg := load_config({"TZ": "Europe/Madrid", "SAFETY_FACTOR": "1.2",
+    tick(cfg := load_config({"TZ": "Europe/Madrid", "TIMER_SET_AT": "00:00",
+                                 "SAFETY_FACTOR": "1.2",
                              "OPENSEARCH_URL": "http://x", "BMS_INDEX": "i",
                              "EWCLOUD_EMAIL": "a", "EWCLOUD_PASS": "b",
                              "SW_MAIN_DEVICEID": "d", "SW_MAIN_DEVICEKEY": "k",
@@ -192,7 +193,8 @@ def test_unknown_counter_or_voltage_stays_conservative():
     st = AppState(); st.morning_done = True
     deps = FakeDeps(remaining_ah=None, switch="off", inventory_timers=[],
                     buckets=NEED300, v_avg=None, pack_v=None)
-    tick(load_config({"TZ": "Europe/Madrid", "SAFETY_FACTOR": "1.2",
+    tick(load_config({"TZ": "Europe/Madrid", "TIMER_SET_AT": "00:00",
+                                 "SAFETY_FACTOR": "1.2",
                       "OPENSEARCH_URL": "http://x", "BMS_INDEX": "i",
                       "EWCLOUD_EMAIL": "a", "EWCLOUD_PASS": "b",
                       "SW_MAIN_DEVICEID": "d", "SW_MAIN_DEVICEKEY": "k",
@@ -215,7 +217,8 @@ def test_v_avg_query_failure_falls_back_to_the_live_pack_voltage():
     st = AppState(); st.morning_done = True
     deps = AvgBoom(remaining_ah=50.0, switch="off", inventory_timers=[],
                    buckets=NEED300, pack_v=PACK_V_REAL, v_avg=13.05)
-    tick(load_config({"TZ": "Europe/Madrid", "SAFETY_FACTOR": "1.2",
+    tick(load_config({"TZ": "Europe/Madrid", "TIMER_SET_AT": "00:00",
+                                 "SAFETY_FACTOR": "1.2",
                       "OPENSEARCH_URL": "http://x", "BMS_INDEX": "i",
                       "EWCLOUD_EMAIL": "a", "EWCLOUD_PASS": "b",
                       "SW_MAIN_DEVICEID": "d", "SW_MAIN_DEVICEKEY": "k",
@@ -234,7 +237,8 @@ def test_restart_mid_eve_available_continues_from_the_counter_alone():
     live = AppState(); live.morning_done = True
     deps = FakeDeps(min_v=3.30, remaining_ah=80.0, switch="off",
                     inventory_timers=[], buckets=NEED300)
-    tick(load_config({"TZ": "Europe/Madrid", "SAFETY_FACTOR": "1.2",
+    tick(load_config({"TZ": "Europe/Madrid", "TIMER_SET_AT": "00:00",
+                                 "SAFETY_FACTOR": "1.2",
                       "OPENSEARCH_URL": "http://x", "BMS_INDEX": "i",
                       "EWCLOUD_EMAIL": "a", "EWCLOUD_PASS": "b",
                       "SW_MAIN_DEVICEID": "d", "SW_MAIN_DEVICEKEY": "k",
@@ -242,7 +246,8 @@ def test_restart_mid_eve_available_continues_from_the_counter_alone():
          live, deps, D(20, 40))
     long_running = [f for e, f in deps.audits if e == "night_need"][-1]["inputs"]
     restarted = AppState(); restarted.morning_done = True    # fresh process, 20:45
-    tick(load_config({"TZ": "Europe/Madrid", "SAFETY_FACTOR": "1.2",
+    tick(load_config({"TZ": "Europe/Madrid", "TIMER_SET_AT": "00:00",
+                                 "SAFETY_FACTOR": "1.2",
                       "OPENSEARCH_URL": "http://x", "BMS_INDEX": "i",
                       "EWCLOUD_EMAIL": "a", "EWCLOUD_PASS": "b",
                       "SW_MAIN_DEVICEID": "d", "SW_MAIN_DEVICEKEY": "k",
@@ -263,7 +268,8 @@ def test_zero_counter_is_conservative_never_a_voltage_guess():
     st = AppState(); st.morning_done = True
     deps = FakeDeps(min_v=3.30, remaining_ah=0.0, switch="off",
                     inventory_timers=[], buckets=NEED300)
-    tick(load_config({"TZ": "Europe/Madrid", "SAFETY_FACTOR": "1.2",
+    tick(load_config({"TZ": "Europe/Madrid", "TIMER_SET_AT": "00:00",
+                                 "SAFETY_FACTOR": "1.2",
                       "OPENSEARCH_URL": "http://x", "BMS_INDEX": "i",
                       "EWCLOUD_EMAIL": "a", "EWCLOUD_PASS": "b",
                       "SW_MAIN_DEVICEID": "d", "SW_MAIN_DEVICEKEY": "k",
@@ -273,7 +279,8 @@ def test_zero_counter_is_conservative_never_a_voltage_guess():
     assert night["available_wh"] == 0.0
     from gridguard.planner import ratio_ok
     assert ratio_ok(night["available_wh"], 300.0,
-                    load_config({"TZ": "Europe/Madrid", "SAFETY_FACTOR": "1.2",
+                    load_config({"TZ": "Europe/Madrid", "TIMER_SET_AT": "00:00",
+                                 "SAFETY_FACTOR": "1.2",
                                  "OPENSEARCH_URL": "http://x", "BMS_INDEX": "i",
                                  "EWCLOUD_EMAIL": "a", "EWCLOUD_PASS": "b",
                                  "SW_MAIN_DEVICEID": "d", "SW_MAIN_DEVICEKEY": "k",
@@ -288,7 +295,8 @@ def test_zero_counter_is_conservative_never_a_voltage_guess():
 # band). These pins are BYTE-faithful to the pre-wave behavior.
 def test_deep_emergency_byte_regression_pin():
     st, deps = AppState(), FakeDeps(min_v=2.89, switch="off")
-    tick(load_config({"TZ": "Europe/Madrid", "SAFETY_FACTOR": "1.2",
+    tick(load_config({"TZ": "Europe/Madrid", "TIMER_SET_AT": "00:00",
+                                 "SAFETY_FACTOR": "1.2",
                       "OPENSEARCH_URL": "http://x", "BMS_INDEX": "i",
                       "EWCLOUD_EMAIL": "a", "EWCLOUD_PASS": "b",
                       "SW_MAIN_DEVICEID": "d", "SW_MAIN_DEVICEKEY": "k",
@@ -306,7 +314,8 @@ def test_deep_emergency_byte_regression_pin():
 
 def test_low_capacity_ah_tief_byte_regression_pin():
     st, deps = AppState(), FakeDeps(min_v=3.14, remaining_ah=4.5, switch="off")
-    tick(load_config({"TZ": "Europe/Madrid", "SAFETY_FACTOR": "1.2",
+    tick(load_config({"TZ": "Europe/Madrid", "TIMER_SET_AT": "00:00",
+                                 "SAFETY_FACTOR": "1.2",
                       "OPENSEARCH_URL": "http://x", "BMS_INDEX": "i",
                       "EWCLOUD_EMAIL": "a", "EWCLOUD_PASS": "b",
                       "SW_MAIN_DEVICEID": "d", "SW_MAIN_DEVICEKEY": "k",
@@ -326,7 +335,8 @@ def test_knee_floor_catches_a_lying_high_counter():
     pack in the deep band; the corrected cell voltage decides, the counter is
     disclosed."""
     st, deps = AppState(), FakeDeps(min_v=3.14, remaining_ah=100.0, switch="off")
-    tick(load_config({"TZ": "Europe/Madrid", "SAFETY_FACTOR": "1.2",
+    tick(load_config({"TZ": "Europe/Madrid", "TIMER_SET_AT": "00:00",
+                                 "SAFETY_FACTOR": "1.2",
                       "OPENSEARCH_URL": "http://x", "BMS_INDEX": "i",
                       "EWCLOUD_EMAIL": "a", "EWCLOUD_PASS": "b",
                       "SW_MAIN_DEVICEID": "d", "SW_MAIN_DEVICEKEY": "k",
@@ -340,7 +350,8 @@ def test_knee_floor_catches_a_lying_high_counter():
 def test_voltage_floor_truth_table_untouched():
     """The floor functions are byte-untouched by this change — pin the
     boundaries (voltage keeps ONLY the deep/knee band)."""
-    c = load_config({"TZ": "Europe/Madrid", "SAFETY_FACTOR": "1.2",
+    c = load_config({"TZ": "Europe/Madrid", "TIMER_SET_AT": "00:00",
+                                 "SAFETY_FACTOR": "1.2",
                      "OPENSEARCH_URL": "http://x", "BMS_INDEX": "i",
                      "EWCLOUD_EMAIL": "a", "EWCLOUD_PASS": "b",
                      "SW_MAIN_DEVICEID": "d", "SW_MAIN_DEVICEKEY": "k",
