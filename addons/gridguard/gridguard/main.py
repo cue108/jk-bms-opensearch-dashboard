@@ -12,8 +12,8 @@ from .learn import NightProfile, learn_profile, night_need_wh
 from .messages import msg, title
 from .notify import push as ntfy_push
 from .periods import night_windows
-from .planner import (TimerPlan, build_on_timer,
-                        hold_reason, local_cron,
+from .planner import (TimerPlan, action_day_floor_pct, build_on_timer,
+                      hold_reason, local_cron,
                       night_floor_wh, plan_evening, reference_crossing)
 from .reach import reachable as _reachable
 from .reference import (audit_inputs as reference_audit_inputs,
@@ -571,8 +571,25 @@ def tick(cfg: Config, st: AppState, deps, now: datetime, *, probe_due: bool = Fa
         _span_ok = True
         try:
             _rate = (deps.reference_load() or {}).get("wh_h")
-            _floor = night_floor_wh(cfg, reading.full_ah, reading.pack_v, None)
             _avail = (reading.remaining_ah or 0.0) * (reading.pack_v or 0.0)
+            # The span is measured against the SAME floor the eve crosses
+            # against: the tier band OF THE DAY THE DISCHARGE WOULD END ON
+            # (action_day_floor_pct probes the crossing under today's and
+            # tomorrow's band and settles on the band whose day matches).
+            # Below that band the projected grid-off span is not positive —
+            # releasing would revert the eve's imminent return and the two
+            # paths would alternate act for act (fire → ON → release → OFF →
+            # re-arm). No tier anywhere → 0.0 → the raw span, as before;
+            # unknown rate/floor → the guard below keeps the doctrine
+            # (release allowed, nothing to anchor against).
+            _floor_pct = action_day_floor_pct(
+                now, cfg, available_wh=_avail, need_wh=None, load_wh_h=_rate,
+                night_len_hours=0.0, full_ah=reading.full_ah,
+                pack_v=reading.pack_v, reserve_floor_pct=tier_now,
+                reserve_floor_pct_next=_active_tier_pct(
+                    cfg, st, deps, now.date() + timedelta(days=1)))
+            _floor = night_floor_wh(cfg, reading.full_ah, reading.pack_v,
+                                    _floor_pct)
             if isinstance(_rate, (int, float)) and not isinstance(_rate, bool) \
                     and _rate > 0 and _floor is not None \
                     and reading.remaining_ah is not None:

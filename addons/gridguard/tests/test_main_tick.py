@@ -373,6 +373,50 @@ def test_drain_release_needs_thirty_minutes_of_span():
     assert not any(a[0] == "switch_off" for a in deps.acts)
 
 
+def _storm_tomorrow():
+    """Outlook: TODAY clean (tier 0), TOMORROW the storm day (tier 50)."""
+    return ([{"date": "2026-10-18", "weather_code": 3, "gust_max_kmh": 10.0,
+              "precip_sum_mm": 0.0, "radiation_sum_j": 14e6},
+             {"date": "2026-10-19", "weather_code": 95, "gust_max_kmh": 40.0,
+              "precip_sum_mm": 0.0, "radiation_sum_j": 14e6}],
+            "2026-10-18T21:42:00")
+
+
+def test_drain_release_measures_the_span_against_the_action_day_band():
+    """Gate ↔ eve floor symmetry: the eve programs the crossing against the
+    tier OF THE DAY THE TIMER FIRES ON (planner.action_day_floor_pct) —
+    below that band its head is 0 and it arms an imminent return (fire =
+    the next minute). The drain release must measure its projected grid-off
+    span against the SAME floor, or the two paths alternate every tick:
+    timer fires → ON → release → OFF → re-arm (an evening of ON/OFF churn
+    on the mains). Pack below TOMORROW's band while TODAY is clean: the
+    release holds the grid ON — there is no grid-off span above the band
+    to spend."""
+    st = AppState()
+    deps = FakeDeps(min_v=3.284, remaining_ah=38.9, soc_pct=17.0, switch="on",
+                    pack_v=13.1, v_avg=13.1, solar_window=[], sun_ok=True,
+                    ref={"wh_h": 150.5})
+    deps.outlook_days = _storm_tomorrow
+    tick(cfg, st, deps, D(21, 57))
+    assert not any(a[0] == "switch_off" for a in deps.acts)
+    # the eve agrees with the hold (its own action-day floor says the same)
+    assert deps.plan_seen and deps.plan_seen[-1][0] == "keep_grid"
+
+
+def test_drain_release_still_runs_above_the_action_day_band():
+    """Regression guard for the span-anchor floor: with real headroom above
+    TOMORROW's band the release runs exactly as before (span above the band
+    ÷ reference rate ≥ 30 min) — the band may only ever SHORTEN the span,
+    never block a healthy drain."""
+    st = AppState()
+    deps = FakeDeps(min_v=3.284, remaining_ah=150.0, soc_pct=60.0, switch="on",
+                    pack_v=13.1, v_avg=13.1, solar_window=[], sun_ok=True,
+                    ref={"wh_h": 150.5})
+    deps.outlook_days = _storm_tomorrow
+    tick(cfg, st, deps, D(21, 57))
+    assert [a[0] for a in deps.acts] == ["disable_on_timers", "switch_off"]
+
+
 def test_eve_keeps_the_standing_program_instead_of_rearming():
     """A SINGLE grid-on prediction: an armed
     program on the device IS the night's prediction from the load-profile
