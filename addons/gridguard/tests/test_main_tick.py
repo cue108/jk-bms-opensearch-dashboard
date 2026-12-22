@@ -1042,7 +1042,7 @@ def make_deps(monkeypatch):
         monkeypatch.setattr("gridguard.audit.AuditLog", _StubAudit)
         pushed = []
         monkeypatch.setattr("gridguard.main.ntfy_push",
-                            lambda webhook, title, text: pushed.append((title, text)))
+                            lambda webhook, title, text, **k: pushed.append((title, text)))
         deps = RealDeps(load_config({**GOOD, **env}))
         deps.pushes = pushed                      # captured ntfy pushes (never a real call)
         return deps
@@ -1246,7 +1246,7 @@ def test_realdeps_push_audits_event(make_deps):
 
 def test_realdeps_push_audit_lands_even_when_ntfy_explodes(make_deps, monkeypatch):
     deps = make_deps()
-    def boom(*a):                                             # adversarial sink
+    def boom(*a, **k):                                       # adversarial sink
         raise OSError("ntfy down")
     monkeypatch.setattr("gridguard.main.ntfy_push", boom)
     with pytest.raises(OSError):

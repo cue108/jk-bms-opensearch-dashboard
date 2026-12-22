@@ -2145,7 +2145,8 @@ class RealDeps:
         stays advisory-only. The ntfy DISPLAY title stays localized
         (messages.title) — kind = the query key, title = the language layer."""
         try:
-            ntfy_push(self.cfg.ntfy_webhook, title(kind, self.cfg.msg_lang), text)
+            ntfy_push(self.cfg.ntfy_webhook, title(kind, self.cfg.msg_lang), text,
+                      auth=(self.cfg.ntfy_user, self.cfg.ntfy_pass))
         finally:
             self.audit("push", kind=kind, inputs={"text": text[:60]})
 

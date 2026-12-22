@@ -85,7 +85,7 @@ def _real_deps(monkeypatch):
     monkeypatch.setattr("gridguard.audit.AuditLog", _StubAudit)
     pushed = []
     monkeypatch.setattr("gridguard.main.ntfy_push",
-                        lambda webhook, title, text: pushed.append((title, text)))
+                        lambda webhook, title, text, **k: pushed.append((title, text)))
     deps = RealDeps(load_config(GOOD))
     deps.pushes = pushed
     return deps

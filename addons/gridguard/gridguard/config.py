@@ -60,6 +60,8 @@ class Config:
     sw_devicekey: str
     sw_ip: str
     ntfy_webhook: str
+    ntfy_user: str                         # NPM access-list basic auth for
+    ntfy_pass: str                         # ntfy.cue4net.com (Wave B) — "" = none
     msg_lang: str
     poll_fast_s: int
     poll_morning_s: int
@@ -221,7 +223,9 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
         bms_remaining_path=e.get("BMS_REMAINING_AH_PATH", "soc.remaining_ah"),
         ew_email=e["EWCLOUD_EMAIL"], ew_pass=e["EWCLOUD_PASS"], ew_cc=e.get("EWCLOUD_CC", "+34"),
         sw_deviceid=e["SW_MAIN_DEVICEID"], sw_devicekey=e["SW_MAIN_DEVICEKEY"], sw_ip=e["SW_MAIN_IP"],
-        ntfy_webhook=e["NTFY_WEBHOOK"], msg_lang=e.get("MSG_LANG", "en"),
+        ntfy_webhook=e["NTFY_WEBHOOK"],
+        ntfy_user=e.get("NTFY_USER", ""), ntfy_pass=e.get("NTFY_PASS", ""),
+        msg_lang=e.get("MSG_LANG", "en"),
         poll_fast_s=int(e.get("POLL_FAST_S", "300")), poll_morning_s=int(e.get("POLL_MORNING_S", "600")),
         probe_night_s=int(e.get("PROBE_NIGHT_S", "1800")),
         log_dir=Path(e.get("LOG_DIR", "/data")),
